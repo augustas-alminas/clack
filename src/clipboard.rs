@@ -177,7 +177,7 @@ fn dib(bgra: &[u8], w: u32, h: u32) -> Option<HGLOBAL> {
             let src = &bgra[y * row..(y + 1) * row];
             let d = &mut dst[(h as usize - 1 - y) * row..(h as usize - y) * row];
             d.copy_from_slice(src);
-            for px in d.chunks_exact_mut(4) {
+            for px in d.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
         }

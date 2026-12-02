@@ -744,7 +744,7 @@ mod tests {
         assert_eq!(got[0].0, 10);
         assert_eq!(got[9].0, 110, "the last picture stays until the end");
         for (k, (_, px)) in got.iter().enumerate() {
-            for (a, b) in px.chunks_exact(4).zip(frames[k].chunks_exact(4)) {
+            for (a, b) in px.as_chunks::<4>().0.iter().zip(frames[k].as_chunks::<4>().0) {
                 assert_eq!([a[0], a[1], a[2]], [b[2], b[1], b[0]], "frame {k}");
             }
         }
@@ -775,11 +775,15 @@ mod tests {
         assert!(at(b"moov") < at(b"mdat"), "index in front");
         let got = crate::mp4::decode(&out.bytes, 320, 240).unwrap();
         assert_eq!(got.len(), 60, "decoded frames ({})", out.encoder);
+        // Windows' software H.264 encoder writes a constant ctts offset (usually one frame)
+        // for B-frame reordering so PTS >= DTS; hardware encoders typically start at 0.
+        let t0 = got[0].0;
+        assert!((0..=666_667).contains(&t0), "unexpected initial timestamp {t0} ({})", out.encoder);
         // Slot k shows recording frame min(k / 3, 9).
         for (k, (t, px)) in got.iter().enumerate() {
-            assert!((*t - k as i64 * 333_333).abs() < 20_000, "slot {k} at {t}");
+            assert!(((*t - t0) - k as i64 * 333_333).abs() < 20_000, "slot {k} at {t} (t0={t0}, {})", out.encoder);
             let src = &frames[(k / 3).min(9)];
-            let err: u64 = px.chunks_exact(4).zip(src.chunks_exact(4)).map(|(a, b)| (0..3).map(|c| a[c].abs_diff(b[c]) as u64).sum::<u64>()).sum();
+            let err: u64 = px.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).map(|(a, b)| (0..3).map(|c| a[c].abs_diff(b[c]) as u64).sum::<u64>()).sum();
             let mean = err as f64 / (320.0 * 240.0 * 3.0);
             assert!(mean < 3.0, "slot {k}: mean error {mean:.2} ({})", out.encoder);
         }

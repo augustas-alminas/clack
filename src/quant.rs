@@ -38,7 +38,7 @@ impl Default for Scratch {
 /// the whole picture, so the dither pattern lines up between frames that cover different boxes.
 pub fn quantize(px: &[u8], w: usize, h: usize, x0: usize, y0: usize, s: &mut Scratch) -> Indexed {
     let n = w * h;
-    let has_t = px.chunks_exact(4).take(n).any(|p| p[3] == 0);
+    let has_t = px.as_chunks::<4>().0.iter().take(n).any(|p| p[3] == 0);
     let max = if has_t { 255 } else { 256 };
     if let Some(out) = exact(px, n, max, has_t) {
         return out;
@@ -59,7 +59,7 @@ fn exact(px: &[u8], n: usize, max: usize, has_t: bool) -> Option<Indexed> {
     let mut indices = Vec::with_capacity(n);
     let (mut last_key, mut last_idx) = (u32::MAX, 0u8);
     let mut count = 0usize;
-    for p in px.chunks_exact(4).take(n) {
+    for p in px.as_chunks::<4>().0.iter().take(n) {
         if p[3] == 0 {
             indices.push(255); // the transparent index, fixed below
             continue;
@@ -93,7 +93,7 @@ fn exact(px: &[u8], n: usize, max: usize, has_t: bool) -> Option<Indexed> {
     let transparent = has_t.then(|| {
         let t = count as u8; // count <= 255 here
         if t != 255 {
-            for (i, p) in indices.iter_mut().zip(px.chunks_exact(4)) {
+            for (i, p) in indices.iter_mut().zip(px.as_chunks::<4>().0) {
                 if p[3] == 0 {
                     *i = t;
                 }
@@ -296,7 +296,7 @@ impl Moments {
 fn wu(px: &[u8], n: usize, k: usize, s: &mut Scratch) -> Vec<[i32; 3]> {
     let m = s.wu.get_or_insert_with(Moments::new);
     m.clear();
-    for p in px.chunks_exact(4).take(n) {
+    for p in px.as_chunks::<4>().0.iter().take(n) {
         if p[3] == 0 {
             continue;
         }
@@ -483,7 +483,7 @@ mod tests {
         assert!(q.exact);
         assert_eq!(q.transparent, Some(3), "transparent index right after the 3 colors");
         assert_eq!(q.palette.len(), 4 * 3);
-        for (i, p) in px.chunks_exact(4).enumerate() {
+        for (i, p) in px.as_chunks::<4>().0.iter().enumerate() {
             if p[3] == 0 {
                 assert_eq!(q.indices[i], 3);
             } else {
@@ -511,7 +511,7 @@ mod tests {
         assert!(q.palette.len() <= 256 * 3);
         assert!(q.dithered, "a gradient is smooth content");
         let mut err = 0f64;
-        for (i, p) in px.chunks_exact(4).enumerate() {
+        for (i, p) in px.as_chunks::<4>().0.iter().enumerate() {
             let c = rgb(&q, i);
             err += ((c[0] as f64 - p[2] as f64).powi(2) + (c[1] as f64 - p[1] as f64).powi(2) + (c[2] as f64 - p[0] as f64).powi(2)).sqrt();
         }

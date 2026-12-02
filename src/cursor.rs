@@ -78,7 +78,7 @@ mod tests {
 
     fn img(w: usize, h: usize, v: u8) -> Vec<u8> {
         let mut i = vec![v; w * h * 4];
-        for p in i.chunks_exact_mut(4) {
+        for p in i.as_chunks_mut::<4>().0 {
             p[3] = 255;
         }
         i

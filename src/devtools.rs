@@ -49,7 +49,7 @@ pub fn run(out: &Path) -> i32 {
 fn save_png(path: &Path, bgra: &[u8], w: u32, h: u32) -> Result<(), String> {
     // Un-premultiply BGRA → RGBA.
     let mut rgba = Vec::with_capacity(bgra.len());
-    for px in bgra.chunks_exact(4) {
+    for px in bgra.as_chunks::<4>().0 {
         let a = px[3] as f32 / 255.0;
         let un = |c: u8| if a > 0.0 { ((c as f32 / a).min(255.0)) as u8 } else { 0 };
         rgba.extend_from_slice(&[un(px[2]), un(px[1]), un(px[0]), px[3]]);
@@ -334,7 +334,7 @@ fn scenes(out: &Path, rep: &mut String) -> Result<(), String> {
     for size in [16u32, 32, 256] {
         let rgba = crate::art::render_icon_rgba(size);
         let mut bgra = rgba.clone();
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
             let a = px[3] as u32;
             for ch in px.iter_mut().take(3) {
@@ -400,7 +400,7 @@ fn screen_capture(g: &Gfx, dup: &mut crate::capture::Duplicator, out: &Path, rep
         let mut reference = Vec::new();
         {
             let mut rgb = Vec::with_capacity((s.w * s.h * 3) as usize);
-            for px in s.bgra.chunks_exact(4) {
+            for px in s.bgra.as_chunks::<4>().0 {
                 rgb.extend_from_slice(&[px[2], px[1], px[0]]);
             }
             let mut enc = png::Encoder::new(&mut reference, s.w, s.h);
@@ -416,7 +416,7 @@ fn screen_capture(g: &Gfx, dup: &mut crate::capture::Duplicator, out: &Path, rep
         let mut r = dec.read_info().map_err(|e| e.to_string())?;
         let mut buf = vec![0u8; r.output_buffer_size().ok_or("size")?];
         r.next_frame(&mut buf).map_err(|e| e.to_string())?;
-        let exact = buf.chunks_exact(3).zip(s.bgra.chunks_exact(4)).all(|(d, p)| d[0] == p[2] && d[1] == p[1] && d[2] == p[0]);
+        let exact = buf.as_chunks::<3>().0.iter().zip(s.bgra.as_chunks::<4>().0).all(|(d, p)| d[0] == p[2] && d[1] == p[1] && d[2] == p[0]);
         let _ = writeln!(
             rep,
             "capture screen #{i} {}x{} via {}: grab {:.1}/{:.1}/{:.1} ms, mean diff vs composite {:.2}; pngfast {:.1} ms {} KB (exact={exact}); png crate {:.1} ms {} KB",
@@ -1447,7 +1447,7 @@ pub fn shot_window(path: &Path) -> i32 {
             let s = ((y0 + y) * cap.width as usize + x0) * 4;
             crop[y * w * 4..(y + 1) * w * 4].copy_from_slice(&px[s..s + w * 4]);
         }
-        for p in crop.chunks_exact_mut(4) {
+        for p in crop.as_chunks_mut::<4>().0 {
             p[3] = 255;
         }
         save_png(path, &crop, w as u32, h as u32)
@@ -1846,7 +1846,7 @@ fn exclude_check_run(rep: &mut String) -> Result<(), String> {
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
         let o = rec.stop()?;
-        let magenta = o.last.chunks_exact(4).filter(|p| p[2] > 240 && p[1] < 20 && p[0] > 240).count();
+        let magenta = o.last.as_chunks::<4>().0.iter().filter(|p| p[2] > 240 && p[1] < 20 && p[0] > 240).count();
         let _ = writeln!(rep, "{label}: {} frames, {magenta} magenta pixels in the last frame (box is {} px)", o.rec.frames.len(), bw * bh);
         if label == "excluded" && magenta > 0 {
             result = Err("an excluded window showed up in the recording".to_string());
@@ -1985,7 +1985,7 @@ fn export_bench_run(out: &Path, rep: &mut String, mp4: bool) -> Result<(), Strin
                 n = frames.len();
                 delay = (end / 10_000) as u32;
                 if let Some((_, px)) = frames.last() {
-                    canvas = px.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+                    canvas = px.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], 255]).collect();
                 }
             }
             let mut opts = gif::DecodeOptions::new();
@@ -2007,7 +2007,7 @@ fn export_bench_run(out: &Path, rep: &mut String, mp4: bool) -> Result<(), Strin
             let mut err = String::new();
             if (gw, gh) == (w, h) && !cursor {
                 let (mut sum, mut max) = (0u64, 0u8);
-                for (a, b) in canvas.chunks_exact(4).zip(f.chunks_exact(4)) {
+                for (a, b) in canvas.as_chunks::<4>().0.iter().zip(f.as_chunks::<4>().0) {
                     for (x, y) in [(a[0], b[2]), (a[1], b[1]), (a[2], b[0])] {
                         let e = x.abs_diff(y);
                         sum += e as u64;
@@ -2035,7 +2035,7 @@ fn export_bench_run(out: &Path, rep: &mut String, mp4: bool) -> Result<(), Strin
             let ext = if mp4 { "mp4" } else { "gif" };
             let stem = format!("{ext}-{name}-{fps}fps-{ow}x{oh}");
             let _ = std::fs::write(out.join(format!("{stem}.{ext}")), &enc.bytes);
-            let rgba_to_bgra: Vec<u8> = canvas.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+            let rgba_to_bgra: Vec<u8> = canvas.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], 255]).collect();
             save_png(&out.join(format!("{stem}-last.png")), &rgba_to_bgra, gw as u32, gh as u32)?;
         }
     }

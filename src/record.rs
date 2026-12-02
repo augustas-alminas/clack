@@ -393,9 +393,9 @@ fn blit_rotated(src: &[u8], pitch: usize, geo: &Geometry, r: PixRect, uy0: usize
 }
 
 fn copy_opaque(d: &mut [u8], s: &[u8]) {
-    for (d, s) in d.chunks_exact_mut(4).zip(s.chunks_exact(4)) {
-        let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]) | 0xFF00_0000;
-        d.copy_from_slice(&v.to_le_bytes());
+    for (d, s) in d.as_chunks_mut::<4>().0.iter_mut().zip(s.as_chunks::<4>().0) {
+        let v = u32::from_le_bytes(*s) | 0xFF00_0000;
+        *d = v.to_le_bytes();
     }
 }
 

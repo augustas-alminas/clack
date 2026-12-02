@@ -150,7 +150,7 @@ fn encode_strip(bgra: &[u8], w: usize, y0: usize, y1: usize, first: bool, last: 
 
 #[inline]
 fn to_rgb(src: &[u8], dst: &mut [u8]) {
-    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+    for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<3>().0) {
         d[0] = s[2];
         d[1] = s[1];
         d[2] = s[0];

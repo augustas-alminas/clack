@@ -51,10 +51,11 @@ jobs:
         with:
           prefix-key: v1-clack
 
-      - name: Run tests and clippy before packaging
-        run: |
-          cargo test
-          cargo clippy --all-targets -- -D warnings
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Build release clack.exe and export icon
         shell: pwsh
@@ -74,6 +75,7 @@ jobs:
       - name: Build per-user NSIS installer
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $ver = "${{ steps.version.outputs.value }}"
           $quad = "${{ steps.version.outputs.quad }}"
           New-Item -ItemType Directory -Force -Path dist-release | Out-Null
@@ -100,6 +102,7 @@ jobs:
           CLACK_SIGNING_PRIVATE_KEY: ${{ secrets.CLACK_SIGNING_PRIVATE_KEY }}
           CLACK_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.CLACK_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $tag = "${{ github.ref_name }}"
           $ver = "${{ steps.version.outputs.value }}"
           $outDir = (Resolve-Path dist-release).Path
@@ -150,6 +153,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $tag = "${{ github.ref_name }}"
           $ver = "${{ steps.version.outputs.value }}"
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"

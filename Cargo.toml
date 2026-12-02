@@ -14,11 +14,11 @@ path = "src/main.rs"
 [features]
 # Developer harness: `clack --dev <dir>` renders UI states offscreen and runs the export
 # pipeline headlessly. Not part of normal builds.
-devtools = []
+devtools = ["dep:png"]
 
 [dependencies]
-png = "0.18"
-# Already in the tree through `png`; used directly by the parallel encoder (pngfast.rs).
+png = { version = "0.18", optional = true }
+# Used directly by the parallel PNG encoder (pngfast.rs).
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 crc32fast = "1.5"
 simd-adler32 = "0.3"
@@ -73,6 +73,9 @@ features = [
 ]
 
 [build-dependencies]
+png = "0.18"
+
+[dev-dependencies]
 png = "0.18"
 
 [profile.release]

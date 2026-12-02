@@ -59,11 +59,14 @@ jobs:
         with:
           prefix-key: v1-clack
 
-      - name: Run unit tests, clippy, and release build
-        run: |
-          cargo test
-          cargo clippy --all-targets -- -D warnings
-          cargo build --release
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build release binary
+        run: cargo build --release
 
       - name: Verify devtools feature compiles cleanly
         env:
