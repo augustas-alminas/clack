@@ -133,16 +133,17 @@ jobs:
           ) | Set-Content -Path $sumsPath -Encoding ascii
 
           if ($env:CLACK_SIGNING_PRIVATE_KEY) {
-            $minisign = (Get-Command minisign -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
-            if (-not $minisign) {
-              choco install minisign -y --no-progress
-              $minisign = (Get-Command minisign -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
-              if (-not $minisign -and (Test-Path "C:\ProgramData\chocolatey\bin\minisign.exe")) {
-                $minisign = "C:\ProgramData\chocolatey\bin\minisign.exe"
-              }
+            $msZip = Join-Path $env:RUNNER_TEMP "minisign-0.12-win64.zip"
+            $msDir = Join-Path $env:RUNNER_TEMP "minisign-0.12"
+            Invoke-WebRequest -Uri "https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-win64.zip" -OutFile $msZip
+            $msHash = (Get-FileHash -Algorithm SHA256 -Path $msZip).Hash.ToLowerInvariant()
+            if ($msHash -ne "37b600344e20c19314b2e82813db2bfdcc408b77b876f7727889dbd46d539479") {
+              throw "Unexpected SHA-256 for minisign-0.12-win64.zip: $msHash"
             }
-            if (-not $minisign) {
-              throw "minisign.exe not found after installing minisign"
+            Expand-Archive -Path $msZip -DestinationPath $msDir -Force
+            $minisign = Join-Path $msDir "minisign-win64\x86_64\minisign.exe"
+            if (-not (Test-Path $minisign)) {
+              throw "minisign.exe not found at $minisign"
             }
             $keyFile = Join-Path $env:RUNNER_TEMP "clack.key"
             Set-Content -Path $keyFile -Value $env:CLACK_SIGNING_PRIVATE_KEY -NoNewline -Encoding ascii
