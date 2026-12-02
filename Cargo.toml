@@ -1,0 +1,86 @@
+[package]
+name = "clack"
+version = "0.1.0"
+edition = "2021"
+description = "Fast, native Windows screen snipper, annotator, and GIF/MP4 recorder"
+license = "MIT"
+repository = "https://github.com/augustas-alminas/clack"
+build = "build.rs"
+
+[[bin]]
+name = "clack"
+path = "src/main.rs"
+
+[features]
+# Developer harness: `clack --dev <dir>` renders UI states offscreen and runs the export
+# pipeline headlessly. Not part of normal builds.
+devtools = []
+
+[dependencies]
+png = "0.18"
+# Already in the tree through `png`; used directly by the parallel encoder (pngfast.rs).
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+crc32fast = "1.5"
+simd-adler32 = "0.3"
+# Screen recording: lossless codecs for the change-rectangle stream. LZ4 for flat UI, QOI where
+# LZ4 does poorly (photos, video); the dev harness benchmarks both (`--dev-record-bench`).
+qoi = "0.4"
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "checked-decode"] }
+# GIF export: container and LZW only (frames are quantized by our own `quant.rs`; LZW runs per
+# frame in parallel through `make_lzw_pre_encoded`).
+gif = { version = "0.14", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+sha2 = "0.10"
+minisign-verify = "0.3"
+windows-numerics = "0.3"
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_System_Performance",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+    "Win32_Security",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Controls",
+    "Win32_Media_MediaFoundation",
+    "Win32_Networking_WinHttp",
+]
+
+[build-dependencies]
+png = "0.18"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2

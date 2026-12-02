@@ -1,0 +1,196 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version tag to verify (optional, e.g. v0.1.0)'
+        required: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release-windows:
+    name: Build & Draft Release (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Verify version matches tag
+        id: version
+        shell: pwsh
+        run: |
+          $rawTag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
+          $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if ($rawTag) {
+            $ver = $rawTag.TrimStart('v')
+            if ($cargoVer -ne $ver) {
+              throw "Version mismatch for tag ${rawTag}: Cargo.toml=${cargoVer}"
+            }
+          } else {
+            $ver = $cargoVer
+          }
+          $parts = ($ver -split '[.\-]' | Where-Object { $_ -match '^\d+$' })
+          while ($parts.Count -lt 4) { $parts += '0' }
+          $quad = ($parts[0..3] -join '.')
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "value=$ver" -Encoding utf8
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "quad=$quad" -Encoding utf8
+          Write-Host "Release version: $ver (PE/NSIS quad: $quad)"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-clack
+
+      - name: Run tests and clippy before packaging
+        run: |
+          cargo test
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Build release clack.exe and export icon
+        shell: pwsh
+        env:
+          CLACK_WRITE_ICO: dist-release/clack.ico
+        run: cargo build --release
+
+      - name: Verify clack.exe Windows PE metadata
+        shell: pwsh
+        run: |
+          $info = (Get-Item target/release/clack.exe).VersionInfo
+          if ($info.ProductName -ne "Clack" -or -not $info.FileDescription -or $info.CompanyName -ne "Augustas Alminas") {
+            throw "Unexpected PE metadata on clack.exe: ProductName='$($info.ProductName)', FileDescription='$($info.FileDescription)', CompanyName='$($info.CompanyName)'"
+          }
+          Write-Host "Verified clack.exe PE metadata: $($info.ProductName) $($info.ProductVersion)"
+
+      - name: Build per-user NSIS installer
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.version.outputs.value }}"
+          $quad = "${{ steps.version.outputs.quad }}"
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          $outFile = (Join-Path (Resolve-Path dist-release).Path "Clack_${ver}_x64-setup.exe")
+          $exePath = (Resolve-Path target/release/clack.exe).Path
+          $icoPath = (Resolve-Path dist-release/clack.ico).Path
+          $licPath = (Resolve-Path LICENSE).Path
+          & makensis /V2 `
+            "/DVERSION=$ver" `
+            "/DVERSION_QUAD=$quad" `
+            "/DEXE_PATH=$exePath" `
+            "/DICON_PATH=$icoPath" `
+            "/DLICENSE_PATH=$licPath" `
+            "/DOUT_FILE=$outFile" `
+            installer/clack.nsi
+          if ($LASTEXITCODE -ne 0) {
+            throw "makensis failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Package portable zip, SHA256SUMS.txt, and signed latest.json
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          CLACK_SIGNING_PRIVATE_KEY: ${{ secrets.CLACK_SIGNING_PRIVATE_KEY }}
+          CLACK_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.CLACK_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = "${{ steps.version.outputs.value }}"
+          $outDir = (Resolve-Path dist-release).Path
+          $installer = Join-Path $outDir "Clack_${ver}_x64-setup.exe"
+          $zipPath = Join-Path $outDir "clack-${tag}-x86_64-pc-windows-msvc.zip"
+          Compress-Archive -Path target/release/clack.exe, LICENSE, README.md -DestinationPath $zipPath -Force
+
+          $instHash = (Get-FileHash -Algorithm SHA256 -Path $installer).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          $sumsPath = Join-Path $outDir "SHA256SUMS.txt"
+          @(
+            "$instHash  $(Split-Path -Leaf $installer)"
+            "$zipHash  $(Split-Path -Leaf $zipPath)"
+          ) | Set-Content -Path $sumsPath -Encoding ascii
+
+          if ($env:CLACK_SIGNING_PRIVATE_KEY) {
+            choco install minisign -y --no-progress
+            $keyFile = Join-Path $env:RUNNER_TEMP "clack.key"
+            Set-Content -Path $keyFile -Value $env:CLACK_SIGNING_PRIVATE_KEY -NoNewline -Encoding ascii
+            $sigPath = "$installer.minisig"
+            $pw = $env:CLACK_SIGNING_PRIVATE_KEY_PASSWORD
+            if ($pw) {
+              $pw | minisign -S -H -s $keyFile -m $installer -x $sigPath
+            } else {
+              minisign -S -H -s $keyFile -m $installer -x $sigPath
+            }
+            if ($LASTEXITCODE -ne 0) {
+              throw "minisign signing failed with exit code $LASTEXITCODE"
+            }
+            Remove-Item -Force $keyFile
+            $sigText = (Get-Content -Path $sigPath -Raw).Replace("`r`n", "`n")
+            $manifest = [ordered]@{
+              version = $ver
+              pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+              notes = "Clack $tag"
+              url = "https://github.com/augustas-alminas/clack/releases/download/$tag/Clack_${ver}_x64-setup.exe"
+              sha256 = $instHash
+              signature = $sigText
+            }
+            $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $outDir "latest.json") -Encoding utf8
+          } else {
+            Write-Host "CLACK_SIGNING_PRIVATE_KEY not set — skipping latest.json generation."
+          }
+
+      - name: Create Draft GitHub Release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = "${{ steps.version.outputs.value }}"
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          @"
+          ## What's Changed
+
+          <!-- Add release highlights before publishing -->
+
+          ## Downloads (Windows x64)
+
+          - **Installer:** ``Clack_${ver}_x64-setup.exe`` (per-user install to ``%LOCALAPPDATA%\Programs\Clack\``, adds ``clack.exe`` to user ``PATH``, Ed25519-signed updates)
+          - **Portable:** ``clack-${tag}-x86_64-pc-windows-msvc.zip``
+          - **Checksums:** ``SHA256SUMS.txt``
+
+          ## Verification
+
+          0.x releases are currently unsigned open-source builds, so Windows SmartScreen may prompt on first run (**More info -> Run anyway**). Verify downloads against ``SHA256SUMS.txt`` or GitHub SLSA build provenance attestations:
+
+          ``````sh
+          gh attestation verify Clack_${ver}_x64-setup.exe -R augustas-alminas/clack
+          gh attestation verify clack-${tag}-x86_64-pc-windows-msvc.zip -R augustas-alminas/clack
+          ``````
+
+          See [``SECURITY.md``](https://github.com/augustas-alminas/clack/blob/main/SECURITY.md#release-verification--integrity) for full verification details.
+          "@ | Set-Content -Path $notesFile -Encoding utf8
+
+          $assets = @(
+            "dist-release/Clack_${ver}_x64-setup.exe",
+            "dist-release/clack-${tag}-x86_64-pc-windows-msvc.zip",
+            "dist-release/SHA256SUMS.txt"
+          )
+          if (Test-Path "dist-release/latest.json") {
+            $assets += "dist-release/latest.json"
+          }
+          gh release create $tag @assets --draft --title "Clack $tag" --notes-file $notesFile
+
+      - name: Generate build provenance attestations
+        if: github.ref_type == 'tag'
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist-release/Clack_${{ steps.version.outputs.value }}_x64-setup.exe
+            dist-release/clack-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip
+            target/release/clack.exe

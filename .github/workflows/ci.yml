@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'LICENSE'
+      - 'AGENTS.md'
+      - 'CONTRIBUTING.md'
+      - 'SECURITY.md'
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      run_build: ${{ steps.filter.outputs.run_build }}
+    steps:
+      - name: Check whether build inputs changed
+        id: filter
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "run_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files="$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate --jq '.[].filename')"
+          if [ -z "$files" ] || printf '%s\n' "$files" | grep -Eqv '^(README\.md$|LICENSE$|AGENTS\.md$|CONTRIBUTING\.md$|SECURITY\.md$)'; then
+            echo "run_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Only docs changed — skipping Windows build."
+            echo "run_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  verify:
+    name: Build & Verify (Windows)
+    needs: changes
+    if: needs.changes.outputs.run_build == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-clack
+
+      - name: Run unit tests, clippy, and release build
+        run: |
+          cargo test
+          cargo clippy --all-targets -- -D warnings
+          cargo build --release
+
+      - name: Verify devtools feature compiles cleanly
+        env:
+          CARGO_TARGET_DIR: target/devtools
+        run: cargo clippy --features devtools --all-targets -- -D warnings
+
+      - name: Verify clack.exe Windows PE metadata
+        shell: pwsh
+        run: |
+          $info = (Get-Item target/release/clack.exe).VersionInfo
+          if ($info.ProductName -ne "Clack" -or -not $info.FileDescription -or $info.CompanyName -ne "Augustas Alminas") {
+            throw "Unexpected PE metadata on clack.exe: ProductName='$($info.ProductName)', FileDescription='$($info.FileDescription)', CompanyName='$($info.CompanyName)'"
+          }
+          Write-Host "Verified clack.exe PE metadata: $($info.ProductName) $($info.ProductVersion) ($($info.FileDescription))"
