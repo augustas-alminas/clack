@@ -83,7 +83,21 @@ jobs:
           $exePath = (Resolve-Path target/release/clack.exe).Path
           $icoPath = (Resolve-Path dist-release/clack.ico).Path
           $licPath = (Resolve-Path LICENSE).Path
-          & makensis /V2 `
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            $makensis = (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+            if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+              $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+            }
+          }
+          if (-not $makensis) {
+            throw "makensis.exe not found after installing NSIS"
+          }
+          & $makensis /V2 `
             "/DVERSION=$ver" `
             "/DVERSION_QUAD=$quad" `
             "/DEXE_PATH=$exePath" `
@@ -119,15 +133,25 @@ jobs:
           ) | Set-Content -Path $sumsPath -Encoding ascii
 
           if ($env:CLACK_SIGNING_PRIVATE_KEY) {
-            choco install minisign -y --no-progress
+            $minisign = (Get-Command minisign -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+            if (-not $minisign) {
+              choco install minisign -y --no-progress
+              $minisign = (Get-Command minisign -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+              if (-not $minisign -and (Test-Path "C:\ProgramData\chocolatey\bin\minisign.exe")) {
+                $minisign = "C:\ProgramData\chocolatey\bin\minisign.exe"
+              }
+            }
+            if (-not $minisign) {
+              throw "minisign.exe not found after installing minisign"
+            }
             $keyFile = Join-Path $env:RUNNER_TEMP "clack.key"
             Set-Content -Path $keyFile -Value $env:CLACK_SIGNING_PRIVATE_KEY -NoNewline -Encoding ascii
             $sigPath = "$installer.minisig"
             $pw = $env:CLACK_SIGNING_PRIVATE_KEY_PASSWORD
             if ($pw) {
-              $pw | minisign -S -H -s $keyFile -m $installer -x $sigPath
+              $pw | & $minisign -S -H -s $keyFile -m $installer -x $sigPath
             } else {
-              minisign -S -H -s $keyFile -m $installer -x $sigPath
+              & $minisign -S -H -s $keyFile -m $installer -x $sigPath
             }
             if ($LASTEXITCODE -ne 0) {
               throw "minisign signing failed with exit code $LASTEXITCODE"
@@ -191,7 +215,7 @@ jobs:
           gh release create $tag @assets --draft --title "Clack $tag" --notes-file $notesFile
 
       - name: Generate build provenance attestations
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' && github.event.repository.private == false
         uses: actions/attest@v4
         with:
           subject-path: |
