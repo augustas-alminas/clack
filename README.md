@@ -21,7 +21,7 @@ Windows 10/11 (x64) is supported.
 
 ## Shortcuts & CLI
 
-Clack runs quietly in the system tray. Left-click the tray icon to start a snip; right-click for the menu (Snip, Capture screen, Record, open screenshots or recordings folder, Settings, Updates, Quit).
+Clack runs quietly in the system tray. Left-click the tray icon to open Settings; right-click for the menu (Snip, Capture screen, Record, open screenshots or recordings folder, Settings, Updates, Quit).
 
 Four global shortcuts can be customized in **Settings** — any key works, including bare `F13`–`F24` macro keys:
 

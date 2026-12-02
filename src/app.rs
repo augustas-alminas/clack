@@ -294,8 +294,7 @@ pub fn run(start: Start) -> i32 {
             available_update: None,
         };
         app.dup.warm(&app.gfx);
-        let tip = app.tip();
-        app.tray.add(&tip);
+        app.tray.add("Clack");
         let hk_err = SLOTS.iter().filter_map(|s| app.register_slot(*s)).next();
         tray::refresh_autostart_path();
         if app.cfg.check_updates
@@ -379,11 +378,6 @@ fn message_loop() -> i32 {
 }
 
 impl App {
-    fn tip(&self) -> String {
-        let hk = if self.cfg.hotkey.trim().is_empty() { "the tray icon" } else { self.cfg.hotkey.as_str() };
-        format!("Clack — {hk} to snip")
-    }
-
     fn cfg_hotkey(&self, slot: Slot) -> &str {
         match slot {
             Slot::Snip => &self.cfg.hotkey,
@@ -470,8 +464,6 @@ impl App {
             }
         };
         save_value(key, &config::toml_string(&text));
-        let tip = self.tip();
-        self.tray.set_tip(&tip);
         Ok(())
     }
 
@@ -495,8 +487,6 @@ impl App {
                 self.tray.balloon("Clack", &format!("{} is now {}.", slot.label(), self.cfg_hotkey(slot)), false);
             }
         }
-        let tip = self.tip();
-        self.tray.set_tip(&tip);
         self.sync_settings();
     }
 
@@ -1264,9 +1254,7 @@ impl App {
                 const NIN_SELECT: u32 = WM_USER;
                 const NIN_KEYSELECT: u32 = WM_USER + 1;
                 const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
-                if ev == NIN_SELECT || ev == NIN_KEYSELECT {
-                    self.start_snip();
-                } else if ev == NIN_BALLOONUSERCLICK {
+                if ev == NIN_SELECT || ev == NIN_KEYSELECT || ev == NIN_BALLOONUSERCLICK {
                     self.open_settings();
                 }
             }
@@ -1312,8 +1300,7 @@ impl App {
             WM_ENDSESSION => self.tray.remove(),
             WM_CLOSE => {} // the hidden main window lives as long as the app
             m if m == TASKBAR_CREATED.load(Ordering::Relaxed) && m != 0 => {
-                let tip = self.tip();
-                self.tray.readd(&tip);
+                self.tray.readd("Clack");
             }
             _ => return None,
         }

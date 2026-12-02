@@ -70,15 +70,6 @@ impl Tray {
         self.add(tip);
     }
 
-    pub fn set_tip(&self, tip: &str) {
-        let mut d = self.data();
-        d.uFlags = NIF_TIP | NIF_SHOWTIP;
-        copy_wide(&mut d.szTip, tip);
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
-        }
-    }
-
     pub fn balloon(&self, title: &str, text: &str, error: bool) {
         let mut d = self.data();
         d.uFlags = NIF_INFO;
@@ -193,7 +184,7 @@ pub fn show_menu(hwnd: HWND, at: POINT, info: &MenuInfo) -> usize {
         add(ID_SETTINGS, "Settings…");
         sep();
         add(ID_QUIT, "Quit Clack");
-        let _ = SetMenuDefaultItem(menu, ID_SNIP as u32, 0);
+        let _ = SetMenuDefaultItem(menu, ID_SETTINGS as u32, 0);
 
         let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenu(
