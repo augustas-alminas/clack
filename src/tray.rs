@@ -326,6 +326,8 @@ const CAPABILITIES_KEY: &str = "Software\\Clack\\Capabilities";
 /// Name under `RegisteredApplications`; the installer removes it on uninstall.
 const REGISTERED_APP: &str = "Clack";
 const SCREENCLIP_CHOICE_KEY: &str = "Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\ms-screenclip\\UserChoice";
+/// Newer Windows 11 builds record the choice here and leave `UserChoice` at its old value.
+const SCREENCLIP_CHOICE_LATEST_KEY: &str = "Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\ms-screenclip\\UserChoiceLatest\\ProgId";
 
 fn reg_string(root: HKEY, key: &str, name: Option<&str>) -> Option<String> {
     let key = HSTRING::from(key);
@@ -362,8 +364,15 @@ pub fn screenclip_supported() -> bool {
 /// True when the user picked Clack as the default app for `ms-screenclip:` and Clack is still
 /// registered for it (an uninstall removes the registration, but not the user's choice).
 pub fn screenclip_default() -> bool {
-    reg_string(HKEY_CURRENT_USER, SCREENCLIP_CHOICE_KEY, Some("ProgId")).is_some_and(|p| p.eq_ignore_ascii_case(SCREENCLIP_PROGID))
-        && reg_string(HKEY_CURRENT_USER, SCREENCLIP_COMMAND_KEY, None).is_some()
+    let latest = reg_string(HKEY_CURRENT_USER, SCREENCLIP_CHOICE_LATEST_KEY, Some("ProgId"));
+    let choice = reg_string(HKEY_CURRENT_USER, SCREENCLIP_CHOICE_KEY, Some("ProgId"));
+    is_screenclip_choice(latest.as_deref(), choice.as_deref()) && reg_string(HKEY_CURRENT_USER, SCREENCLIP_COMMAND_KEY, None).is_some()
+}
+
+/// Whether the stored default-app choice names Clack. `UserChoiceLatest` wins when present:
+/// Windows builds that have it stop updating `UserChoice`.
+fn is_screenclip_choice(latest: Option<&str>, choice: Option<&str>) -> bool {
+    latest.or(choice).is_some_and(|p| p.eq_ignore_ascii_case(SCREENCLIP_PROGID))
 }
 
 /// Registers this exe (per user) as an app that can open `ms-screenclip:` links, so it shows
@@ -504,6 +513,16 @@ fn remove_path_entry(path: &str, dir: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenclip_choice_prefers_user_choice_latest() {
+        let other = "AppXfeq5vwnakrw6cy02kzhq8ekhhsremh62";
+        assert!(is_screenclip_choice(Some("Clack.screenclip"), Some(other)));
+        assert!(!is_screenclip_choice(Some(other), Some("Clack.screenclip")));
+        assert!(is_screenclip_choice(None, Some("clack.SCREENCLIP")));
+        assert!(!is_screenclip_choice(None, Some(other)));
+        assert!(!is_screenclip_choice(None, None));
+    }
 
     #[test]
     fn user_path_add_and_remove_preserve_env_vars_and_dedupe() {
