@@ -522,8 +522,8 @@ impl SettingsWindow {
                 "Clipboard",
                 vec![Row::new(
                     Icon::Copy,
-                    "Copy image pixels too",
-                    vec![("Lets you paste directly into browsers, chat apps, and Office. The PNG file is always copied.".into(), Line::Normal)],
+                    "Also copy as image",
+                    vec![("For pasting into browsers, chat apps and Office. The PNG file is copied either way.".into(), Line::Normal)],
                     Kind::Toggle(Field::CopyImage),
                 )],
             ),
