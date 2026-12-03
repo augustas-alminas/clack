@@ -54,6 +54,7 @@ pub const CMD_SETTINGS: usize = 3;
 pub const CMD_SCREEN: usize = 4;
 pub const CMD_RECORD: usize = 5;
 pub const CMD_RECORD_START: usize = 6;
+pub const CMD_RECORD_PICKER: usize = 7;
 
 const TIMER_CONFIG: usize = 10;
 const TIMER_CLIPBOARD: usize = 11;
@@ -170,7 +171,7 @@ pub struct App {
     available_update: Option<Available>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[allow(clippy::enum_variant_names)]
 pub enum Start {
     /// Started by the user: show a "running" notice.
@@ -187,6 +188,9 @@ pub enum Start {
     Record,
     /// Started via --record-start: (no instance was running, so nothing to start or stop).
     RecordStart,
+    /// Started by an `ms-screenclip:` link that asks for a recording: show the area picker,
+    /// but only when nothing else is going on.
+    RecordPicker,
 }
 
 pub fn run(start: Start) -> i32 {
@@ -297,6 +301,7 @@ pub fn run(start: Start) -> i32 {
         app.tray.add("Clack");
         let hk_err = SLOTS.iter().filter_map(|s| app.register_slot(*s)).next();
         tray::refresh_autostart_path();
+        tray::refresh_screenclip_path();
         if app.cfg.check_updates
             && updater::unix_now().saturating_sub(ui.last_update_check) >= updater::AUTO_CHECK_INTERVAL_SECS
         {
@@ -323,6 +328,7 @@ pub fn run(start: Start) -> i32 {
             Start::Settings => Some(CMD_SETTINGS),
             Start::Record => Some(CMD_RECORD),
             Start::RecordStart => Some(CMD_RECORD_START),
+            Start::RecordPicker => Some(CMD_RECORD_PICKER),
             _ => None,
         };
         if let Some(cmd) = cmd {
@@ -623,6 +629,16 @@ impl App {
             return;
         }
         self.sync_arm();
+    }
+
+    /// A recording asked for from outside (an `ms-screenclip:` link): shows the area picker when
+    /// nothing is going on. Unlike the Record key it never discards a recording or closes an
+    /// overlay, because the request may not come from the user.
+    fn open_record_picker(&mut self) {
+        if self.recording.is_some() || self.overlay.as_ref().is_some_and(|o| o.visible) {
+            return;
+        }
+        self.start_record();
     }
 
     /// While the area is being picked, keeps a recorder armed on the monitor it will be on,
@@ -1002,7 +1018,8 @@ impl App {
     // ------------------------------------------------------------------ settings window
 
     fn model(&self) -> Model {
-        Model::from_config(&self.cfg, tray::autostart_enabled(), self.update_state.clone())
+        let screenclip = tray::screenclip_supported().then(tray::screenclip_default);
+        Model::from_config(&self.cfg, tray::autostart_enabled(), screenclip, self.update_state.clone())
     }
 
     fn open_settings(&mut self) {
@@ -1083,7 +1100,7 @@ impl App {
             }
             Edit::CheckUpdates => self.check_updates(false),
             Edit::InstallUpdate => self.install_update(),
-            Edit::PickFolder(_) | Edit::OpenFolder(_) | Edit::OpenConfigFile | Edit::OpenReleases => {}
+            Edit::PickFolder(_) | Edit::OpenFolder(_) | Edit::OpenConfigFile | Edit::OpenReleases | Edit::SetUpScreenclip => {}
         }
         self.sync_settings();
     }
@@ -1247,6 +1264,7 @@ impl App {
                 CMD_SCREEN => self.capture_screen(),
                 CMD_RECORD => self.start_record(),
                 CMD_RECORD_START => self.record_start_stop(),
+                CMD_RECORD_PICKER => self.open_record_picker(),
                 CMD_SETTINGS => self.open_settings(),
                 CMD_QUIT => self.quit(),
                 _ => {}
@@ -1358,6 +1376,13 @@ fn apply_settings_edit(hwnd: HWND, e: Edit) {
         }
         Edit::OpenConfigFile => tray::open_file(&config::config_path()),
         Edit::OpenReleases => tray::open_url(updater::RELEASES_URL),
+        Edit::SetUpScreenclip => {
+            if tray::register_screenclip() {
+                tray::open_default_apps();
+            } else {
+                report_error("Couldn't register Clack for Win+Shift+S.");
+            }
+        }
         e => {
             with_app(|app| app.apply_edit(e));
         }
@@ -1427,6 +1452,11 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 
 unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let r = with_app(|app| {
+        // Back from another app (maybe Windows Settings): what the window shows about the
+        // system, like the Win+Shift+S default app, may have changed.
+        if msg == WM_ACTIVATE && loword(wp.0 as isize) as u32 != WA_INACTIVE {
+            app.sync_settings();
+        }
         let s = app.settings.as_mut()?;
         Some(s.handle(&app.gfx, msg, wp, lp))
     });

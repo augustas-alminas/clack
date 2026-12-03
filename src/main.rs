@@ -69,7 +69,8 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let arg = std::env::args().nth(1).unwrap_or_default().to_ascii_lowercase();
+    // Lossy: the first argument can come from outside (an `ms-screenclip:` link).
+    let arg = std::env::args_os().nth(1).map(|a| a.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let arg = arg.trim_start_matches(['-', '/']);
     let start = match arg {
         "" => app::Start::Normal,
@@ -79,6 +80,10 @@ fn main() {
         "record-start" | "rec-start" | "record-stop" => app::Start::RecordStart,
         "settings" | "config" => app::Start::Settings,
         "background" | "bg" | "tray" => app::Start::Background,
+        uri if uri.starts_with(tray::SCREENCLIP_SCHEME) => match screenclip_start(uri) {
+            Some(start) => start,
+            None => return,
+        },
         #[cfg(feature = "devtools")]
         "dev-shot" => std::process::exit(devtools::shot(std::path::Path::new(&std::env::args().nth(2).unwrap_or_default()))),
         #[cfg(feature = "devtools")]
@@ -142,6 +147,7 @@ fn main() {
             app::Start::Screen => app::CMD_SCREEN,
             app::Start::Record => app::CMD_RECORD,
             app::Start::RecordStart => app::CMD_RECORD_START,
+            app::Start::RecordPicker => app::CMD_RECORD_PICKER,
             app::Start::Normal | app::Start::Settings => app::CMD_SETTINGS,
         };
         forward(cmd);
@@ -151,6 +157,24 @@ fn main() {
         return;
     }
     std::process::exit(app::run(start));
+}
+
+/// What an `ms-screenclip:` launch starts. Windows opens the protocol's default app for
+/// Win+Shift+S (and Print Screen, when set to open screen capture), and any app or web page
+/// can open such a link. So the URI only ever picks between a snip and the record picker
+/// (`ms-screenclip://capture/video`, or the older `ms-screenclip:?type=recording`);
+/// everything else in it is ignored. `ms-screenclip://discover` asks what the app can do and
+/// expects no capture UI: `None`.
+fn screenclip_start(uri: &str) -> Option<app::Start> {
+    let rest = uri.strip_prefix(tray::SCREENCLIP_SCHEME).unwrap_or(uri);
+    let rest = rest.split('#').next().unwrap_or_default();
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let path = path.trim_matches('/');
+    if path.starts_with("discover") {
+        return None;
+    }
+    let recording = path.ends_with("video") || query.split('&').any(|pair| pair == "type=recording");
+    Some(if recording { app::Start::RecordPicker } else { app::Start::Snip })
 }
 
 /// Sends a command to the running instance (if any).
@@ -163,5 +187,21 @@ fn forward(cmd: usize) {
             let _ = AllowSetForegroundWindow(pid);
             let _ = PostMessageW(Some(h), app::WM_COMMAND_FROM_CLI, WPARAM(cmd), LPARAM(0));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenclip_uris_pick_snip_or_record_picker() {
+        for uri in ["ms-screenclip:", "ms-screenclip:?source=hotkey", "ms-screenclip://capture/image?redirect-uri=app://video"] {
+            assert_eq!(screenclip_start(uri), Some(app::Start::Snip), "{uri}");
+        }
+        for uri in ["ms-screenclip://capture/video?user-agent=x", "ms-screenclip:?source=hotkey&type=recording"] {
+            assert_eq!(screenclip_start(uri), Some(app::Start::RecordPicker), "{uri}");
+        }
+        assert_eq!(screenclip_start("ms-screenclip://discover?redirect-uri=app://x"), None);
     }
 }

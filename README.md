@@ -30,6 +30,8 @@ Four global shortcuts can be customized or turned off in **Settings** — any ke
 - **Record** (off by default): show or hide the live recording area picker; while recording, stop and discard.
 - **Start / stop recording** (off by default): start recording the selected area (or what the cursor points at); while recording, stop and open the editor.
 
+**Win+Shift+S (Windows 11):** Windows reserves this shortcut and opens the default `ms-screenclip:` app on it. To make that Clack instead of Snipping Tool, click **Set up…** next to **Win+Shift+S** in Settings and choose Clack for **MS-SCREENCLIP** on the Windows default apps page that opens. The same choice applies to `Print Screen` when Windows is set to open screen capture with it.
+
 Every action is also available from the command line (useful for macro pads or scripts):
 
 ```sh

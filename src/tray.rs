@@ -1,4 +1,5 @@
-//! Notification-area icon, its context menu, the folder picker and "start with Windows".
+//! Notification-area icon, its context menu, the folder picker, "start with Windows" and the
+//! Win+Shift+S (`ms-screenclip:`) default-app registration.
 
 use std::path::PathBuf;
 
@@ -310,6 +311,101 @@ pub fn refresh_autostart_path() {
             }
         }
     }
+}
+
+// ------------------------------------------------------------------ Win+Shift+S (ms-screenclip default app)
+
+/// The URI scheme Windows 11 launches for Win+Shift+S (and for Print Screen, when that key is
+/// set to open screen capture). The app the user chose as its default is started with the URI.
+pub const SCREENCLIP_SCHEME: &str = "ms-screenclip:";
+
+const SCREENCLIP_PROGID: &str = "Clack.screenclip";
+const SCREENCLIP_CLASS_KEY: &str = "Software\\Classes\\Clack.screenclip";
+const SCREENCLIP_COMMAND_KEY: &str = "Software\\Classes\\Clack.screenclip\\shell\\open\\command";
+const CAPABILITIES_KEY: &str = "Software\\Clack\\Capabilities";
+/// Name under `RegisteredApplications`; the installer removes it on uninstall.
+const REGISTERED_APP: &str = "Clack";
+const SCREENCLIP_CHOICE_KEY: &str = "Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\ms-screenclip\\UserChoice";
+
+fn reg_string(root: HKEY, key: &str, name: Option<&str>) -> Option<String> {
+    let key = HSTRING::from(key);
+    let name = name.map(HSTRING::from);
+    let name = name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr()));
+    let mut buf = [0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    unsafe {
+        RegGetValueW(root, &key, name, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size))
+            .is_ok()
+            .then(|| from_wide(&buf))
+    }
+}
+
+/// Sets a string under HKCU, creating the key; `name: None` is the key's default value.
+fn set_user_reg_string(key: &str, name: Option<&str>, value: &str) -> bool {
+    let key = HSTRING::from(key);
+    let name = name.map(HSTRING::from);
+    let name = name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr()));
+    let data = wide(value);
+    unsafe {
+        RegSetKeyValueW(HKEY_CURRENT_USER, &key, name, REG_SZ.0, Some(data.as_ptr() as *const _), (data.len() * 2) as u32).is_ok()
+    }
+}
+
+/// Whether to offer the Win+Shift+S option. Windows 11 starts the default `ms-screenclip:`
+/// app on that shortcut; this has not been checked on Windows 10, so it is not offered there.
+pub fn screenclip_supported() -> bool {
+    reg_string(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", Some("CurrentBuildNumber"))
+        .and_then(|b| b.trim().parse::<u32>().ok())
+        .is_some_and(|b| b >= 22000)
+}
+
+/// True when the user picked Clack as the default app for `ms-screenclip:` and Clack is still
+/// registered for it (an uninstall removes the registration, but not the user's choice).
+pub fn screenclip_default() -> bool {
+    reg_string(HKEY_CURRENT_USER, SCREENCLIP_CHOICE_KEY, Some("ProgId")).is_some_and(|p| p.eq_ignore_ascii_case(SCREENCLIP_PROGID))
+        && reg_string(HKEY_CURRENT_USER, SCREENCLIP_COMMAND_KEY, None).is_some()
+}
+
+/// Registers this exe (per user) as an app that can open `ms-screenclip:` links, so it shows
+/// up in Windows' default apps. Windows only lets the user make it the default.
+pub fn register_screenclip() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let exe = exe.display().to_string();
+    let icon = format!("{exe},0");
+    let command = format!("\"{exe}\" \"%1\"");
+    let class = |sub: &str| format!("{SCREENCLIP_CLASS_KEY}{sub}");
+    let values = [
+        (class(""), None, "URL:Clack screen capture"),
+        (class(""), Some("URL Protocol"), ""),
+        (class("\\DefaultIcon"), None, icon.as_str()),
+        (SCREENCLIP_COMMAND_KEY.to_string(), None, command.as_str()),
+        (class("\\Application"), Some("ApplicationName"), "Clack"),
+        (class("\\Application"), Some("ApplicationIcon"), icon.as_str()),
+        (CAPABILITIES_KEY.to_string(), Some("ApplicationName"), "Clack"),
+        (CAPABILITIES_KEY.to_string(), Some("ApplicationDescription"), "Screen snipper, annotator, and GIF/MP4 recorder"),
+        (format!("{CAPABILITIES_KEY}\\URLAssociations"), Some("ms-screenclip"), SCREENCLIP_PROGID),
+        ("Software\\RegisteredApplications".to_string(), Some(REGISTERED_APP), CAPABILITIES_KEY),
+    ];
+    let ok = values.iter().all(|(key, name, value)| set_user_reg_string(key, *name, value));
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+    ok
+}
+
+/// If Clack is registered for `ms-screenclip:` but with a different exe (moved/rebuilt), refresh it.
+pub fn refresh_screenclip_path() {
+    let Some(command) = reg_string(HKEY_CURRENT_USER, SCREENCLIP_COMMAND_KEY, None) else { return };
+    if let Ok(exe) = std::env::current_exe() {
+        if !command.contains(&exe.display().to_string()) {
+            register_screenclip();
+        }
+    }
+}
+
+/// Opens Clack's page in Windows' default apps, where the user picks it for MS-SCREENCLIP.
+pub fn open_default_apps() {
+    open_url(&format!("ms-settings:defaultapps?registeredAppUser={REGISTERED_APP}"));
 }
 
 // ------------------------------------------------------------------ user PATH (NSIS installer helper)

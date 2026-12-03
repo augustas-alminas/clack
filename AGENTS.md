@@ -19,7 +19,7 @@ Guide for contributors and coding agents working in `clack` (**Clack** — fast,
 
 ## Architecture (`src/`)
 
-- `main.rs` — CLI argument dispatch, Per-Monitor-V2 DPI awareness, single-instance mutex (`Local\clack.single-instance`), command forwarding (`WM_COMMAND_FROM_CLI`).
+- `main.rs` — CLI argument dispatch (including `ms-screenclip:` launches from Win+Shift+S), Per-Monitor-V2 DPI awareness, single-instance mutex (`Local\clack.single-instance`), command forwarding (`WM_COMMAND_FROM_CLI`).
 - `app.rs` — Hidden message window, message pump with config-directory watch, global hotkeys (Snip, Capture screen, Record, Start / stop recording), tray wiring, settings edits, export → clipboard → toast flow, recording flow, and updater lifecycle. App state lives in a thread-local `RefCell`; modal loops (tray menu, folder picker) must run outside the borrow.
 - `capture.rs` — Per-output DXGI Desktop Duplication with staging copy across adapters, GDI fallback, monitor/window enumeration, and direct `grab_monitor` capture-screen path.
 - `overlay.rs` — One-window-per-monitor selection & annotation overlay, mode bar (Area / Window / Screen), toolbar, popover, non-stalling magnifier (`ColorProbe`), and live record area picker. Every visible element must be included in `elements()` for dirty-screen tracking.
@@ -32,7 +32,7 @@ Guide for contributors and coding agents working in `clack` (**Clack** — fast,
 - `settings/` — Windows 11 Fluent settings window (`mod.rs`, `model.rs`, `fluent.rs`, `textbox.rs`, `recorder.rs`).
 - `updater.rs` — Native WinHTTP HTTPS update checker, Ed25519 manifest/artifact signature verification, download, and installer handoff.
 - `gfx.rs`, `theme.rs`, `icons.rs`, `art.rs` — Shared D3D11/D2D/DComp device, swap chain `Surface`, vector icons, and procedural app/tray icon (shared with `build.rs`).
-- `toast.rs`, `tray.rs`, `export.rs`, `clipboard.rs`, `config.rs`, `hotkey.rs`, `util.rs` — Status toast, tray icon/menu/folder picker/autostart, file export worker, clipboard payloads, `%APPDATA%\clack\config.toml` & `state.toml`, hotkeys.
+- `toast.rs`, `tray.rs`, `export.rs`, `clipboard.rs`, `config.rs`, `hotkey.rs`, `util.rs` — Status toast, tray icon/menu/folder picker/autostart/`ms-screenclip:` default-app registration, file export worker, clipboard payloads, `%APPDATA%\clack\config.toml` & `state.toml`, hotkeys.
 - `devtools.rs` — Offscreen visual/benchmark harness behind `--features devtools`.
 
 ## Conventions & Win32 Gotchas

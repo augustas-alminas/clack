@@ -63,6 +63,7 @@ enum Id {
     Dim,
     Toast,
     UpdateAction,
+    Screenclip,
     ConfigLink,
 }
 
@@ -472,31 +473,38 @@ impl SettingsWindow {
             }
         };
         let preview = model::file_name_preview(&self.text.text());
-        vec![
-            (
-                "Shortcuts",
-                vec![
-                    Row::new(Icon::Crop, "Snip", hk_desc(Slot::Snip, "Freeze the screen, select an area, and annotate it"), Kind::Hotkey(Slot::Snip)),
-                    Row::new(
-                        Icon::Monitor,
-                        "Capture screen",
-                        hk_desc(Slot::Screen, "Save and copy the monitor under the cursor without the overlay"),
-                        Kind::Hotkey(Slot::Screen),
-                    ),
-                    Row::new(
-                        Icon::Video,
-                        "Record",
-                        hk_desc(Slot::Record, "Show or hide the area picker; while recording, stop and discard"),
-                        Kind::Hotkey(Slot::Record),
-                    ),
-                    Row::new(
-                        Icon::Play,
-                        "Start / stop recording",
-                        hk_desc(Slot::RecordStart, "Start recording the selected area; while recording, stop and keep it"),
-                        Kind::Hotkey(Slot::RecordStart),
-                    ),
-                ],
+        let mut shortcuts = vec![Row::new(Icon::Crop, "Snip", hk_desc(Slot::Snip, "Freeze the screen, select an area, and annotate it"), Kind::Hotkey(Slot::Snip))];
+        // Windows keeps Win+Shift+S for itself, but starts the default `ms-screenclip:` app on it.
+        if let Some(default) = m.screenclip {
+            let line = if default {
+                "Opens Clack instead of Snipping Tool"
+            } else {
+                "Set MS-SCREENCLIP to Clack in Windows default apps"
+            };
+            shortcuts.push(Row::new(Icon::WinLogo, "Win+Shift+S", vec![(line.into(), Line::Normal)], Kind::Screenclip));
+        }
+        shortcuts.extend([
+            Row::new(
+                Icon::Monitor,
+                "Capture screen",
+                hk_desc(Slot::Screen, "Save and copy the monitor under the cursor without the overlay"),
+                Kind::Hotkey(Slot::Screen),
             ),
+            Row::new(
+                Icon::Video,
+                "Record",
+                hk_desc(Slot::Record, "Show or hide the area picker; while recording, stop and discard"),
+                Kind::Hotkey(Slot::Record),
+            ),
+            Row::new(
+                Icon::Play,
+                "Start / stop recording",
+                hk_desc(Slot::RecordStart, "Start recording the selected area; while recording, stop and keep it"),
+                Kind::Hotkey(Slot::RecordStart),
+            ),
+        ]);
+        vec![
+            ("Shortcuts", shortcuts),
             (
                 "Saving",
                 vec![
@@ -636,6 +644,7 @@ impl SettingsWindow {
             Kind::Toggle(_) => self.text_w(g, "Off", 14.0 * s, W_REGULAR).max(self.text_w(g, "On", 14.0 * s, W_REGULAR)) + 12.0 * s + 40.0 * s,
             Kind::Slider(_) => 200.0 * s + 12.0 * s + 48.0 * s,
             Kind::UpdateAction => self.button_w(g, self.update_button().0),
+            Kind::Screenclip => self.button_w(g, self.screenclip_button()),
         };
         let cx1 = x1 - pad;
         let cx0 = cx1 - cw;
@@ -712,8 +721,20 @@ impl SettingsWindow {
                 let r = crect(cx1 - cw, cw);
                 p.ctls.push(Ctl { id: Id::UpdateAction, r, part: r });
             }
+            Kind::Screenclip => {
+                let r = crect(cx1 - cw, cw);
+                p.ctls.push(Ctl { id: Id::Screenclip, r, part: r });
+            }
         }
         h
+    }
+
+    fn screenclip_button(&self) -> &'static str {
+        if self.model.screenclip == Some(true) {
+            "Change…"
+        } else {
+            "Set up…"
+        }
     }
 
     fn button_w(&self, g: &Gfx, label: &str) -> f32 {
@@ -928,6 +949,7 @@ impl SettingsWindow {
                     );
                 }
             }
+            Id::Screenclip => fluent::button(g, t, c.r, self.screenclip_button(), st, s),
             Id::ConfigLink => {
                 let l = self.layout(g, "Open config.toml", 14.0 * s, W_REGULAR, 0.0, Mode::Line);
                 let (_, lh) = layout_size(&l);
@@ -1197,6 +1219,7 @@ impl SettingsWindow {
                 }
                 UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Verifying { .. } => {}
             },
+            Id::Screenclip => self.out.push(Edit::SetUpScreenclip),
             Id::ConfigLink => self.out.push(Edit::OpenConfigFile),
             Id::FileName | Id::Dim | Id::Toast => {}
         }
@@ -1842,6 +1865,7 @@ enum Kind {
     Toggle(Field),
     Slider(Id),
     UpdateAction,
+    Screenclip,
 }
 
 struct Row {
@@ -1935,6 +1959,7 @@ impl SettingsWindow {
             "autostart" => Id::Toggle(Field::Autostart),
             "check-updates" => Id::Toggle(Field::CheckUpdates),
             "update" => Id::UpdateAction,
+            "screenclip" => Id::Screenclip,
             "dim" => Id::Dim,
             "toast" => Id::Toast,
             "link" => Id::ConfigLink,

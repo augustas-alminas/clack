@@ -62,6 +62,8 @@ pub enum Edit {
     CheckUpdates,
     InstallUpdate,
     OpenReleases,
+    /// Register Clack for `ms-screenclip:` and open Windows' default apps (the app runs it).
+    SetUpScreenclip,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,6 +79,9 @@ pub struct Model {
     pub copy_image: bool,
     pub magnifier: bool,
     pub autostart: bool,
+    /// Whether Windows starts Clack for Win+Shift+S; `None` when this Windows has no default
+    /// app for the shortcut.
+    pub screenclip: Option<bool>,
     pub check_updates: bool,
     pub update: UpdateState,
     pub dim: f32,
@@ -87,7 +92,7 @@ pub const DIM_RANGE: (f32, f32) = (0.0, 0.9);
 pub const TOAST_RANGE: (f32, f32) = (0.5, 10.0);
 
 impl Model {
-    pub fn from_config(cfg: &Config, autostart: bool, update: UpdateState) -> Model {
+    pub fn from_config(cfg: &Config, autostart: bool, screenclip: Option<bool>, update: UpdateState) -> Model {
         let hk = |s: &str| if s.trim().is_empty() { None } else { hotkey::parse(s).ok() };
         Model {
             snip: hk(&cfg.hotkey),
@@ -100,6 +105,7 @@ impl Model {
             copy_image: cfg.copy_image_data,
             magnifier: cfg.magnifier,
             autostart,
+            screenclip,
             check_updates: cfg.check_updates,
             update,
             dim: cfg.dim,
