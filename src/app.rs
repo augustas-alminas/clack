@@ -306,11 +306,14 @@ pub fn run(start: Start) -> i32 {
         if let Some(e) = cfg_err.or(hk_err) {
             app.tray.balloon("Clack settings problem", &format!("{e} Click to open Settings."), true);
         } else if start == Start::Normal {
-            app.tray.balloon(
-                "Clack is running",
-                &format!("Press {} to snip. Click here for Settings.", app.cfg.hotkey),
-                false,
-            );
+            // No "Press ... to snip" when the Snip shortcut is turned off.
+            let hotkey = app.cfg.hotkey.trim();
+            let text = if hotkey.is_empty() {
+                "Click here for Settings.".to_string()
+            } else {
+                format!("Press {hotkey} to snip. Click here for Settings.")
+            };
+            app.tray.balloon("Clack is running", &text, false);
         }
         APP.with(|a| *a.borrow_mut() = Some(app));
 

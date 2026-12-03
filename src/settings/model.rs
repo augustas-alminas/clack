@@ -29,11 +29,6 @@ impl Slot {
             Slot::RecordStart => "Start / stop recording",
         }
     }
-
-    /// Optional slots can be turned off (Backspace / the clear button).
-    pub fn optional(self) -> bool {
-        self != Slot::Snip
-    }
 }
 
 /// The folders files are saved to.

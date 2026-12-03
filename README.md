@@ -23,7 +23,7 @@ Windows 10/11 (x64) is supported.
 
 Clack runs quietly in the system tray. Left-click the tray icon to open Settings; right-click for the menu (Snip, Capture screen, Record, open screenshots or recordings folder, Settings, Updates, Quit).
 
-Four global shortcuts can be customized in **Settings** — any key works, including bare `F13`–`F24` macro keys:
+Four global shortcuts can be customized or turned off in **Settings** — any key works, including bare `F13`–`F24` macro keys:
 
 - **Snip** (default `Win+Shift+A`): freeze the screen, pick an area/window/monitor, annotate, and save/copy. Pressing the shortcut again closes the overlay.
 - **Capture screen** (off by default): immediately save and copy the monitor under the cursor with no overlay.

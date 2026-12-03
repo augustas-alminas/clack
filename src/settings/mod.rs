@@ -466,12 +466,7 @@ impl SettingsWindow {
             if let Some(e) = self.errors.get(&slot) {
                 vec![(e.clone(), Line::Error)]
             } else if self.recording == Some(slot) {
-                let hint = if slot.optional() {
-                    "Press the keys you want · Esc cancels · Backspace turns it off"
-                } else {
-                    "Press the keys you want · Esc cancels"
-                };
-                vec![(hint.into(), Line::Accent)]
+                vec![("Press the keys you want · Esc cancels · Backspace turns it off".into(), Line::Accent)]
             } else {
                 vec![(normal.into(), Line::Normal)]
             }
@@ -633,7 +628,7 @@ impl SettingsWindow {
         let cw = match row.kind {
             Kind::Hotkey(slot) => {
                 let bw = self.hotkey_box_w(g, slot);
-                let clear = if slot.optional() && self.model.hotkey(slot).is_some() && self.recording != Some(slot) { 36.0 * s } else { 0.0 };
+                let clear = if self.model.hotkey(slot).is_some() && self.recording != Some(slot) { 36.0 * s } else { 0.0 };
                 bw + clear
             }
             Kind::Folder(_) => self.button_w(g, "Open") + 8.0 * s + self.button_w(g, "Change…"),
@@ -685,7 +680,7 @@ impl SettingsWindow {
             Kind::Hotkey(slot) => {
                 let bw = self.hotkey_box_w(g, slot);
                 let box_r = crect(cx1 - bw, bw);
-                if slot.optional() && self.model.hotkey(slot).is_some() && self.recording != Some(slot) {
+                if self.model.hotkey(slot).is_some() && self.recording != Some(slot) {
                     let cr = crect(box_r.x0 - 36.0 * s, 32.0 * s);
                     p.ctls.push(Ctl { id: Id::Clear(slot), r: cr, part: cr });
                 }
@@ -1430,7 +1425,7 @@ impl SettingsWindow {
                 recorder::Outcome::Combo(hk) => {
                     let bare = hk.mods.0 & !MOD_NOREPEAT.0 == 0;
                     let clear_key = bare && (hk.vk == VK_BACK.0 as u32 || hk.vk == VK_DELETE.0 as u32);
-                    if clear_key && slot.optional() {
+                    if clear_key {
                         self.end_recording();
                         self.out.push(Edit::Hotkey(slot, None));
                     } else if let Err(e) = hk.check_recorded() {
