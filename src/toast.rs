@@ -73,7 +73,7 @@ impl Toast {
             shown_progress: 0.0,
             shown_at: Instant::now(),
             final_at: None,
-            hold: 2.2,
+            hold: 1.0,
             fade_at: None,
             hovering: false,
             scale: 1.0,

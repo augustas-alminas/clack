@@ -9,7 +9,7 @@ use windows::Win32::UI::Shell::{FOLDERID_Pictures, FOLDERID_RoamingAppData, FOLD
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Global hotkey, e.g. "Win+Shift+A", "Ctrl+Alt+S", "PrintScreen".
+    /// Global hotkey, e.g. "Win+Shift+A", "Ctrl+Alt+S", "PrintScreen". Empty = off.
     pub hotkey: String,
     /// Global hotkey that saves and copies the monitor under the cursor, no overlay.
     /// Empty = off.
@@ -51,7 +51,7 @@ impl Default for Config {
             copy_image_data: true,
             magnifier: true,
             dim: 0.5,
-            toast_seconds: 2.2,
+            toast_seconds: 1.0,
             check_updates: true,
         }
     }
@@ -63,6 +63,7 @@ const TEMPLATE: &str = r#"# Clack settings. Most options are easier to change in
 # Global shortcut that starts a snip. Modifiers: Ctrl, Alt, Shift, Win.
 # Keys: A-Z, 0-9, F1-F24, PrintScreen, Space, Insert, Home, End, PageUp, PageDown, Pause, ...
 # You can also trigger a snip from any tool with:  clack.exe --snip
+# Leave empty to turn off.
 hotkey = "Win+Shift+A"
 
 # Global shortcut that saves and copies the monitor under the cursor, without the overlay.
@@ -95,7 +96,7 @@ magnifier = true
 dim = 0.5
 
 # How long the "Copied" confirmation stays visible (seconds).
-toast_seconds = 2.2
+toast_seconds = 1.0
 
 # Quietly check GitHub Releases for newer versions on startup (at most once a day).
 check_updates = true

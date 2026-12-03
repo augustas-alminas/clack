@@ -200,6 +200,12 @@ Section "Uninstall"
   ; Clean up autostart entry if enabled
   DeleteRegValue HKCU "${RUNKEY}" "${PRODUCTNAME}"
 
+  ; Remove the Win+Shift+S (ms-screenclip) default-app registration made from Settings
+  DeleteRegValue HKCU "Software\RegisteredApplications" "${PRODUCTNAME}"
+  DeleteRegKey HKCU "Software\Classes\Clack.screenclip"
+  DeleteRegKey HKCU "Software\Clack"
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+
   Delete "$SMPROGRAMS\${PRODUCTNAME}.lnk"
   Delete "$INSTDIR\clack.exe"
   Delete "$INSTDIR\LICENSE"

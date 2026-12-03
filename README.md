@@ -23,12 +23,14 @@ Windows 10/11 (x64) is supported.
 
 Clack runs quietly in the system tray. Left-click the tray icon to open Settings; right-click for the menu (Snip, Capture screen, Record, open screenshots or recordings folder, Settings, Updates, Quit).
 
-Four global shortcuts can be customized in **Settings** — any key works, including bare `F13`–`F24` macro keys:
+Four global shortcuts can be customized or turned off in **Settings** — any key works, including bare `F13`–`F24` macro keys:
 
 - **Snip** (default `Win+Shift+A`): freeze the screen, pick an area/window/monitor, annotate, and save/copy. Pressing the shortcut again closes the overlay.
 - **Capture screen** (off by default): immediately save and copy the monitor under the cursor with no overlay.
 - **Record** (off by default): show or hide the live recording area picker; while recording, stop and discard.
 - **Start / stop recording** (off by default): start recording the selected area (or what the cursor points at); while recording, stop and open the editor.
+
+**Win+Shift+S (Windows 11):** Windows reserves this shortcut and opens the default `ms-screenclip:` app on it. To make that Clack instead of Snipping Tool, click **Set up…** next to **Win+Shift+S** in Settings and choose Clack for **MS-SCREENCLIP** on the Windows default apps page that opens. The same choice applies to `Print Screen` when Windows is set to open screen capture with it.
 
 Every action is also available from the command line (useful for macro pads or scripts):
 

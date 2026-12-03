@@ -484,6 +484,7 @@ fn settings_scenes(g: &Gfx, out: &Path, rep: &mut String) -> Result<(), String> 
         copy_image: true,
         magnifier: true,
         autostart: true,
+        screenclip: Some(false),
         check_updates: true,
         update: crate::updater::UpdateState::Available { version: "0.2.0".into(), can_install: true },
         dim: 0.5,
@@ -536,6 +537,7 @@ fn settings_scenes(g: &Gfx, out: &Path, rep: &mut String) -> Result<(), String> 
         e.extend(sw.dev_msg(g, WM_LBUTTONUP, 0, c.x, c.y));
         Ok(e)
     };
+    edits.extend(click(&mut sw, "screenclip")?);
     edits.extend(click(&mut sw, "copyimage")?);
     edits.extend(click(&mut sw, "change")?);
     edits.extend(click(&mut sw, "rec-change")?);
@@ -562,6 +564,7 @@ fn settings_scenes(g: &Gfx, out: &Path, rep: &mut String) -> Result<(), String> 
     let _ = writeln!(rep, "settings interaction edits: {edits:?}");
     let _ = writeln!(rep, "settings text after typing: {:?}", sw.dev_text());
     let expect = [
+        Edit::SetUpScreenclip,
         Edit::Toggle(Field::CopyImage, false),
         Edit::PickFolder(Folder::Screenshots),
         Edit::PickFolder(Folder::Recordings),
