@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::UI::Shell::{FOLDERID_Pictures, FOLDERID_RoamingAppData, FOLDERID_Videos, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
-#[derive(Debug, Clone, Deserialize)]
+use crate::annot::Tool;
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// Global hotkey, e.g. "Win+Shift+A", "Ctrl+Alt+S", "PrintScreen". Empty = off.
@@ -25,6 +27,17 @@ pub struct Config {
     pub mode_key: String,
     /// Key inside the overlay that switches between snipping and recording. Empty = off.
     pub snip_record_key: String,
+    /// Tool keys inside the overlay. Empty = off.
+    pub move_key: String,
+    pub pen_key: String,
+    pub highlighter_key: String,
+    pub arrow_key: String,
+    pub line_key: String,
+    pub rectangle_key: String,
+    pub ellipse_key: String,
+    pub text_key: String,
+    pub step_key: String,
+    pub pixelate_key: String,
     /// Folder screenshots are written to. Empty = Pictures\Clack.
     pub save_folder: String,
     /// Folder recordings (GIF, MP4) are written to. Empty = Videos\Clack.
@@ -52,6 +65,16 @@ impl Default for Config {
             record_start_hotkey: String::new(),
             mode_key: "Tab".into(),
             snip_record_key: "Ctrl+R".into(),
+            move_key: Tool::Crop.key().to_string(),
+            pen_key: Tool::Pen.key().to_string(),
+            highlighter_key: Tool::Highlighter.key().to_string(),
+            arrow_key: Tool::Arrow.key().to_string(),
+            line_key: Tool::Line.key().to_string(),
+            rectangle_key: Tool::Rect.key().to_string(),
+            ellipse_key: Tool::Ellipse.key().to_string(),
+            text_key: Tool::Text.key().to_string(),
+            step_key: Tool::Counter.key().to_string(),
+            pixelate_key: Tool::Pixelate.key().to_string(),
             save_folder: String::new(),
             recordings_folder: String::new(),
             file_name: "Snip {date} {time}".into(),
@@ -87,6 +110,18 @@ record_start_hotkey = ""
 # the second switches between snipping and recording. Leave empty to turn off.
 mode_key = "Tab"
 snip_record_key = "Ctrl+R"
+
+# Tool keys inside the overlay. Leave empty to turn one off.
+move_key = "V"
+pen_key = "P"
+highlighter_key = "H"
+arrow_key = "A"
+line_key = "L"
+rectangle_key = "R"
+ellipse_key = "E"
+text_key = "T"
+step_key = "N"
+pixelate_key = "B"
 
 # Where screenshots are saved. Leave empty for "Pictures\Clack".
 save_folder = ""
@@ -314,5 +349,16 @@ impl UiState {
         let mut s = UiState::load();
         f(&mut s);
         s.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_matches_defaults() {
+        let t: Config = toml::from_str(TEMPLATE).unwrap();
+        assert_eq!(t, Config::default());
     }
 }

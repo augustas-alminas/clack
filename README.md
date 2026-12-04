@@ -30,7 +30,7 @@ Four global shortcuts can be customized or turned off in **Settings** — any ke
 - **Record** (off by default): show or hide the live recording area picker (in an open snip, switch to recording); while recording, stop and discard.
 - **Start / stop recording** (off by default): start recording the selected area (or what the cursor points at); while recording, stop and open the editor.
 
-Two keys inside the overlay can be changed there too: **Switch capture mode** (default `Tab`) and **Switch snip / record** (default `Ctrl+R`). Every shortcut has a reset button next to it, and **Reset all shortcuts** puts them all back to their defaults.
+Keys inside the overlay can be changed under **Settings › Overlay keys**: **Switch capture mode** (default `Tab`), **Switch snip / record** (default `Ctrl+R`) and every tool key. Each shortcut has a reset button next to it once it differs from its default, and **Reset all overlay keys** puts that page back to the defaults.
 
 **Win+Shift+S (Windows 11):** Windows reserves this shortcut and opens the default `ms-screenclip:` app on it. To make that Clack instead of Snipping Tool, click **Set up…** next to **Win+Shift+S** in Settings and choose Clack for **MS-SCREENCLIP** on the Windows default apps page that opens. The same choice applies to `Print Screen` when Windows is set to open screen capture with it.
 
@@ -60,7 +60,7 @@ clack --quit         # quit the running instance
 | `Ctrl+C` / `Enter` | Save PNG and copy the file (+ pixels) to the clipboard |
 | `Ctrl+S` | Save PNG only |
 | `Esc` | Close |
-| `V P H A L R E T N B` | Move/resize, pen, highlighter, arrow, line, rectangle, ellipse, text, step number, pixelate |
+| `V P H A L R E T N B` | Move/resize, pen, highlighter, arrow, line, rectangle, ellipse, text, step number, pixelate (changeable in Settings) |
 | `1`–`8`, `[` `]`, mouse wheel | Color and stroke size |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 | `Ctrl+A` (`+Shift`) | Select the whole monitor (or whole desktop) |

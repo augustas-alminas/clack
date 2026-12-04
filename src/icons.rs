@@ -48,9 +48,11 @@ pub enum Icon {
     SkipFwd,
     Download,
     Camera,
+    ChevronRight,
+    Keyboard,
 }
 
-const ALL: [Icon; 37] = [
+const ALL: [Icon; 39] = [
     Icon::Crop,
     Icon::Pen,
     Icon::Highlighter,
@@ -88,6 +90,8 @@ const ALL: [Icon; 37] = [
     Icon::SkipFwd,
     Icon::Download,
     Icon::Camera,
+    Icon::ChevronRight,
+    Icon::Keyboard,
 ];
 
 /// (path data, filled?)
@@ -176,6 +180,12 @@ fn def(icon: Icon) -> &'static [(&'static str, bool)] {
             ("M13.8 10.5v6", false),
         ],
         Icon::Chevron => &[("M7.5 10l4.5 4.5 4.5-4.5", false)],
+        Icon::ChevronRight => &[("M10 7.5l4.5 4.5-4.5 4.5", false)],
+        Icon::Keyboard => &[
+            ("M4.5 6.5h15A1.5 1.5 0 0 1 21 8v8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 16V8a1.5 1.5 0 0 1 1.5-1.5z", false),
+            ("M7 10h.01M10.33 10h.01M13.67 10h.01M17 10h.01M7 12.75h.01M17 12.75h.01", false),
+            ("M10 14h4", false),
+        ],
         Icon::SkipBack => &[("M6.5 6v12", false), ("M18 6.8v10.4a.7.7 0 0 1-1.1.6l-7.6-5.2a.7.7 0 0 1 0-1.2l7.6-5.2a.7.7 0 0 1 1.1.6z", true)],
         Icon::SkipFwd => &[("M17.5 6v12", false), ("M6 6.8v10.4a.7.7 0 0 0 1.1.6l7.6-5.2a.7.7 0 0 0 0-1.2L7.1 6.2A.7.7 0 0 0 6 6.8z", true)],
         Icon::WinLogo => &[

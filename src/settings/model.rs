@@ -2,9 +2,36 @@
 //! window is drawn: the app applies `Edit`s (validating and persisting them) and hands a
 //! fresh `Model` back.
 
+use crate::annot::{Tool, TOOLS};
 use crate::config::Config;
 use crate::hotkey::{self, Hotkey};
 use crate::updater::UpdateState;
+
+/// The `Config` field of a slot, borrowed with `$r` (`&` or `&mut`).
+macro_rules! slot_field {
+    ($slot:expr, $cfg:ident, $($r:tt)+) => {
+        match $slot {
+            Slot::Snip => $($r)+ $cfg.hotkey,
+            Slot::Screen => $($r)+ $cfg.screen_hotkey,
+            Slot::Record => $($r)+ $cfg.record_hotkey,
+            Slot::RecordStart => $($r)+ $cfg.record_start_hotkey,
+            Slot::ModeNext => $($r)+ $cfg.mode_key,
+            Slot::SnipRecord => $($r)+ $cfg.snip_record_key,
+            Slot::Tool(t) => match t {
+                Tool::Crop => $($r)+ $cfg.move_key,
+                Tool::Pen => $($r)+ $cfg.pen_key,
+                Tool::Highlighter => $($r)+ $cfg.highlighter_key,
+                Tool::Arrow => $($r)+ $cfg.arrow_key,
+                Tool::Line => $($r)+ $cfg.line_key,
+                Tool::Rect => $($r)+ $cfg.rectangle_key,
+                Tool::Ellipse => $($r)+ $cfg.ellipse_key,
+                Tool::Text => $($r)+ $cfg.text_key,
+                Tool::Counter => $($r)+ $cfg.step_key,
+                Tool::Pixelate => $($r)+ $cfg.pixelate_key,
+            },
+        }
+    };
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Slot {
@@ -20,11 +47,31 @@ pub enum Slot {
     ModeNext,
     /// Overlay key: switch between snipping and recording.
     SnipRecord,
+    /// Overlay key: pick a tool.
+    Tool(Tool),
 }
 
 /// Shortcuts registered system-wide (the others are keys inside the overlay).
 pub const SLOTS: [Slot; 4] = [Slot::Snip, Slot::Screen, Slot::Record, Slot::RecordStart];
-pub const ALL_SLOTS: [Slot; 6] = [Slot::Snip, Slot::Screen, Slot::Record, Slot::RecordStart, Slot::ModeNext, Slot::SnipRecord];
+/// Every shortcut, global ones first (`Slot::index` is the position here).
+pub const ALL_SLOTS: [Slot; 16] = [
+    Slot::Snip,
+    Slot::Screen,
+    Slot::Record,
+    Slot::RecordStart,
+    Slot::ModeNext,
+    Slot::SnipRecord,
+    Slot::Tool(TOOLS[0]),
+    Slot::Tool(TOOLS[1]),
+    Slot::Tool(TOOLS[2]),
+    Slot::Tool(TOOLS[3]),
+    Slot::Tool(TOOLS[4]),
+    Slot::Tool(TOOLS[5]),
+    Slot::Tool(TOOLS[6]),
+    Slot::Tool(TOOLS[7]),
+    Slot::Tool(TOOLS[8]),
+    Slot::Tool(TOOLS[9]),
+];
 
 impl Slot {
     pub fn label(self) -> &'static str {
@@ -35,6 +82,20 @@ impl Slot {
             Slot::RecordStart => "Start / stop recording",
             Slot::ModeNext => "Switch capture mode",
             Slot::SnipRecord => "Switch snip / record",
+            Slot::Tool(t) => t.label(),
+        }
+    }
+
+    /// Position in `ALL_SLOTS`.
+    pub fn index(self) -> usize {
+        match self {
+            Slot::Snip => 0,
+            Slot::Screen => 1,
+            Slot::Record => 2,
+            Slot::RecordStart => 3,
+            Slot::ModeNext => 4,
+            Slot::SnipRecord => 5,
+            Slot::Tool(t) => 6 + TOOLS.iter().position(|x| *x == t).unwrap_or(0),
         }
     }
 
@@ -52,30 +113,28 @@ impl Slot {
             Slot::RecordStart => "record_start_hotkey",
             Slot::ModeNext => "mode_key",
             Slot::SnipRecord => "snip_record_key",
+            Slot::Tool(t) => match t {
+                Tool::Crop => "move_key",
+                Tool::Pen => "pen_key",
+                Tool::Highlighter => "highlighter_key",
+                Tool::Arrow => "arrow_key",
+                Tool::Line => "line_key",
+                Tool::Rect => "rectangle_key",
+                Tool::Ellipse => "ellipse_key",
+                Tool::Text => "text_key",
+                Tool::Counter => "step_key",
+                Tool::Pixelate => "pixelate_key",
+            },
         }
     }
 
     /// The shortcut text stored in `cfg` ("" = off).
     pub fn config_value(self, cfg: &Config) -> &str {
-        match self {
-            Slot::Snip => &cfg.hotkey,
-            Slot::Screen => &cfg.screen_hotkey,
-            Slot::Record => &cfg.record_hotkey,
-            Slot::RecordStart => &cfg.record_start_hotkey,
-            Slot::ModeNext => &cfg.mode_key,
-            Slot::SnipRecord => &cfg.snip_record_key,
-        }
+        slot_field!(self, cfg, &)
     }
 
     pub fn config_value_mut(self, cfg: &mut Config) -> &mut String {
-        match self {
-            Slot::Snip => &mut cfg.hotkey,
-            Slot::Screen => &mut cfg.screen_hotkey,
-            Slot::Record => &mut cfg.record_hotkey,
-            Slot::RecordStart => &mut cfg.record_start_hotkey,
-            Slot::ModeNext => &mut cfg.mode_key,
-            Slot::SnipRecord => &mut cfg.snip_record_key,
-        }
+        slot_field!(self, cfg, &mut)
     }
 
     /// The shortcut in `cfg`; `None` when off or unreadable.
@@ -123,8 +182,8 @@ pub enum Field {
 pub enum Edit {
     /// New shortcut for a slot; `None` turns it off.
     Hotkey(Slot, Option<Hotkey>),
-    /// Every shortcut back to its default.
-    ResetShortcuts,
+    /// Every overlay key back to its default.
+    ResetOverlayKeys,
     Toggle(Field, bool),
     Dim(f32),
     ToastSeconds(f32),
@@ -142,12 +201,8 @@ pub enum Edit {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
-    pub snip: Option<Hotkey>,
-    pub screen: Option<Hotkey>,
-    pub record: Option<Hotkey>,
-    pub record_start: Option<Hotkey>,
-    pub mode_next: Option<Hotkey>,
-    pub snip_record: Option<Hotkey>,
+    /// Every shortcut, by `Slot::index` (`None` = off).
+    pub keys: [Option<Hotkey>; ALL_SLOTS.len()],
     /// Resolved folders, for display.
     pub folder: String,
     pub recordings_folder: String,
@@ -170,12 +225,7 @@ pub const TOAST_RANGE: (f32, f32) = (0.5, 10.0);
 impl Model {
     pub fn from_config(cfg: &Config, autostart: bool, screenclip: Option<bool>, update: UpdateState) -> Model {
         Model {
-            snip: Slot::Snip.hotkey_in(cfg),
-            screen: Slot::Screen.hotkey_in(cfg),
-            record: Slot::Record.hotkey_in(cfg),
-            record_start: Slot::RecordStart.hotkey_in(cfg),
-            mode_next: Slot::ModeNext.hotkey_in(cfg),
-            snip_record: Slot::SnipRecord.hotkey_in(cfg),
+            keys: ALL_SLOTS.map(|s| s.hotkey_in(cfg)),
             folder: cfg.save_dir().display().to_string(),
             recordings_folder: cfg.recordings_dir().display().to_string(),
             file_name: cfg.file_name.clone(),
@@ -191,14 +241,7 @@ impl Model {
     }
 
     pub fn hotkey(&self, slot: Slot) -> Option<Hotkey> {
-        match slot {
-            Slot::Snip => self.snip,
-            Slot::Screen => self.screen,
-            Slot::Record => self.record,
-            Slot::RecordStart => self.record_start,
-            Slot::ModeNext => self.mode_next,
-            Slot::SnipRecord => self.snip_record,
-        }
+        self.keys[slot.index()]
     }
 
     /// Whether the slot's shortcut differs from what a fresh install has.
@@ -206,9 +249,9 @@ impl Model {
         self.hotkey(slot) != slot.default_hotkey()
     }
 
-    /// Whether any shortcut differs from its default.
-    pub fn any_custom(&self) -> bool {
-        ALL_SLOTS.into_iter().any(|s| self.is_custom(s))
+    /// Whether any overlay key differs from its default.
+    pub fn any_overlay_custom(&self) -> bool {
+        ALL_SLOTS.into_iter().filter(|s| !s.is_global()).any(|s| self.is_custom(s))
     }
 
     pub fn toggle(&self, f: Field) -> bool {
@@ -262,13 +305,23 @@ mod tests {
         assert_eq!(Slot::Screen.default_hotkey(), None);
         assert_eq!(Slot::ModeNext.default_hotkey(), hotkey::parse("Tab").ok());
         assert_eq!(Slot::SnipRecord.default_hotkey(), hotkey::parse("Ctrl+R").ok());
-        assert_eq!(ALL_SLOTS.iter().filter(|s| !s.is_global()).collect::<Vec<_>>(), [&Slot::ModeNext, &Slot::SnipRecord]);
+        assert_eq!(ALL_SLOTS.iter().filter(|s| s.is_global()).count(), SLOTS.len());
+        for (i, slot) in ALL_SLOTS.into_iter().enumerate() {
+            assert_eq!(slot.index(), i);
+        }
+        assert_eq!(Slot::Tool(Tool::Pen).default_hotkey(), hotkey::parse("P").ok());
+        assert!(TOOLS.iter().all(|t| Slot::Tool(*t).default_hotkey().is_some()));
         let mut cfg = Config::default();
         let m = Model::from_config(&cfg, false, None, UpdateState::Idle);
-        assert!(!m.any_custom());
+        assert!(!m.any_overlay_custom());
         cfg.mode_key = String::new();
+        cfg.hotkey = "F16".into();
         let m = Model::from_config(&cfg, false, None, UpdateState::Idle);
-        assert!(m.is_custom(Slot::ModeNext) && !m.is_custom(Slot::Snip) && m.any_custom());
+        assert!(m.is_custom(Slot::ModeNext) && m.is_custom(Slot::Snip) && !m.is_custom(Slot::Tool(Tool::Pen)));
+        assert!(m.any_overlay_custom());
+        cfg.mode_key = "Tab".into();
+        let m = Model::from_config(&cfg, false, None, UpdateState::Idle);
+        assert!(!m.any_overlay_custom(), "a changed global shortcut is not an overlay key");
     }
 
     #[test]

@@ -101,6 +101,14 @@ pub struct Keys {
     pub mode_next: Option<Hotkey>,
     /// Switches between snipping and recording.
     pub snip_record: Option<Hotkey>,
+    /// Tool keys, in `TOOLS` order.
+    pub tools: [Option<Hotkey>; TOOLS.len()],
+}
+
+impl Keys {
+    fn tool(&self, t: Tool) -> Option<Hotkey> {
+        TOOLS.iter().position(|x| *x == t).and_then(|i| self.tools[i])
+    }
 }
 
 impl Mode {
@@ -1762,19 +1770,15 @@ impl Overlay {
             }
             VK_OEM_4 => self.size = self.size.saturating_sub(1),
             VK_OEM_6 => self.size = (self.size + 1).min(2),
-            _ if !ctrl && !alt && (0x31..=0x38).contains(&vk.0) => {
+            _ if !ctrl && !alt && (0x31..0x31 + theme::PALETTE.len() as u16).contains(&vk.0) => {
                 self.color = (vk.0 - 0x31) as usize;
             }
-            _ if !ctrl && !alt => {
-                let ch = char::from_u32(vk.0 as u32).unwrap_or('\0');
-                if let Some(t) = TOOLS.iter().find(|t| t.key() == ch) {
-                    self.tool = *t;
-                    self.popover = false;
-                } else {
-                    return (false, Action::None);
-                }
+            _ => {
+                let bound = TOOLS.iter().zip(self.keys.tools).find(|(_, k)| k.is_some_and(|k| k.matches(key, ctrl, shift, alt)));
+                let Some((t, _)) = bound else { return (false, Action::None) };
+                self.tool = *t;
+                self.popover = false;
             }
-            _ => return (false, Action::None),
         }
         self.invalidate();
         (true, Action::None)
@@ -2119,6 +2123,7 @@ impl Overlay {
         let bound = match b {
             Btn::Mode(_) => self.keys.mode_next,
             Btn::Snip | Btn::Record => self.keys.snip_record,
+            Btn::Tool(t) => self.keys.tool(t),
             _ => return (label, key.to_string()),
         };
         (label, bound.map(|k| k.text()).unwrap_or_default())
@@ -2784,21 +2789,7 @@ fn crate_scale(cap: Option<&Capture>, sel: Option<Rect>) -> f32 {
 
 fn tooltip_fixed(b: Btn) -> (&'static str, &'static str) {
     match b {
-        Btn::Tool(t) => (
-            t.label(),
-            match t {
-                Tool::Crop => "V",
-                Tool::Pen => "P",
-                Tool::Highlighter => "H",
-                Tool::Arrow => "A",
-                Tool::Line => "L",
-                Tool::Rect => "R",
-                Tool::Ellipse => "E",
-                Tool::Text => "T",
-                Tool::Counter => "N",
-                Tool::Pixelate => "B",
-            },
-        ),
+        Btn::Tool(t) => (t.label(), ""),
         Btn::Style => ("Color & size", "1–8  [ ]"),
         Btn::Undo => ("Undo", "Ctrl+Z"),
         Btn::Redo => ("Redo", "Ctrl+Y"),

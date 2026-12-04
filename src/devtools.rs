@@ -62,6 +62,16 @@ fn save_png(path: &Path, bgra: &[u8], w: u32, h: u32) -> Result<(), String> {
     wr.write_image_data(&rgba).map_err(|e| e.to_string())
 }
 
+/// The overlay keys a fresh install has (the app hands the overlay its configured ones).
+fn default_keys() -> crate::overlay::Keys {
+    use crate::settings::Slot;
+    crate::overlay::Keys {
+        mode_next: Slot::ModeNext.default_hotkey(),
+        snip_record: Slot::SnipRecord.default_hotkey(),
+        tools: crate::annot::TOOLS.map(|t| Slot::Tool(t).default_hotkey()),
+    }
+}
+
 fn scenes(out: &Path, rep: &mut String) -> Result<(), String> {
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     unsafe {
@@ -90,6 +100,7 @@ fn scenes(out: &Path, rep: &mut String) -> Result<(), String> {
         .map_err(|e| e.to_string())?
     };
     let mut ov = Overlay::dev_live(&g).map_err(|e| e.to_string())?;
+    ov.set_keys(default_keys());
     let mut dup = crate::capture::Duplicator::default();
     let t = Instant::now();
     dup.warm(&g);
@@ -309,7 +320,9 @@ fn scenes(out: &Path, rep: &mut String) -> Result<(), String> {
         // snip / record key is bound to a bare key for the test.)
         use crate::overlay::{Action, Keys};
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
-        ov.set_keys(Keys { mode_next: crate::hotkey::parse("Tab").ok(), snip_record: crate::hotkey::parse("M").ok() });
+        // Default tool letters, except the pen moved to Q.
+        let tools = crate::annot::TOOLS.map(|t| crate::hotkey::parse(&if t == Tool::Pen { 'Q' } else { t.key() }.to_string()).ok());
+        ov.set_keys(Keys { mode_next: crate::hotkey::parse("Tab").ok(), snip_record: crate::hotkey::parse("M").ok(), tools });
         ov.dev_msg(&g, WM_KEYDOWN, VK_TAB.0 as usize, probe.x, probe.y);
         if ov.dev_current_mode() != Mode::Window {
             return Err(format!("Tab moved to {:?}, not Window", ov.dev_current_mode()));
@@ -336,7 +349,21 @@ fn scenes(out: &Path, rep: &mut String) -> Result<(), String> {
         if !matches!(ov.dev_msg(&g, WM_LBUTTONUP, 0, sr.cx(), sr.cy()), Action::None) {
             return Err("the Snip toggle acted while snipping".into());
         }
-        let _ = writeln!(rep, "mode keys OK (Tab cycles and wraps, snip / record key and toggle ask to switch)");
+        // A rebound tool key picks its tool; the old letter does nothing.
+        ov.dev_scene(None, probe, Tool::Arrow, None, false);
+        ov.dev_msg(&g, WM_KEYDOWN, b'P' as usize, probe.x, probe.y);
+        if ov.dev_state().2 != Tool::Arrow {
+            return Err("P still picks the pen after moving it to Q".into());
+        }
+        ov.dev_msg(&g, WM_KEYDOWN, b'Q' as usize, probe.x, probe.y);
+        if ov.dev_state().2 != Tool::Pen {
+            return Err("Q did not pick the pen".into());
+        }
+        ov.dev_msg(&g, WM_KEYDOWN, b'L' as usize, probe.x, probe.y);
+        if ov.dev_state().2 != Tool::Line {
+            return Err("L did not pick the line".into());
+        }
+        let _ = writeln!(rep, "mode keys OK (Tab cycles and wraps, snip / record key and toggle ask to switch, rebound tool key)");
     }
 
     // --- Record mode: live screen (no frozen image), record bar, frame-rate menu, Enter,
@@ -507,25 +534,15 @@ fn settings_scenes(g: &Gfx, out: &Path, rep: &mut String) -> Result<(), String> 
         )
         .map_err(|e| e.to_string())?
     };
-    let model = Model {
-        snip: crate::hotkey::parse("Win+Shift+A").ok(),
-        screen: crate::hotkey::parse("F16").ok(),
-        record: None,
-        record_start: None,
-        mode_next: crate::hotkey::parse("Alt+M").ok(),
-        snip_record: crate::hotkey::parse("Ctrl+R").ok(),
-        folder: "C:\\Users\\User\\Pictures\\Clack".into(),
-        recordings_folder: "C:\\Users\\User\\Videos\\Clack".into(),
-        file_name: "Snip {date} {time}".into(),
-        copy_image: true,
-        magnifier: true,
-        autostart: true,
-        screenclip: Some(false),
-        check_updates: true,
-        update: crate::updater::UpdateState::Available { version: "0.2.0".into(), can_install: true },
-        dim: 0.5,
+    let cfg = crate::config::Config {
+        screen_hotkey: "F16".into(),
+        mode_key: "Alt+M".into(),
         toast_seconds: 2.2,
+        ..Default::default()
     };
+    let mut model = Model::from_config(&cfg, true, Some(false), crate::updater::UpdateState::Available { version: "0.2.0".into(), can_install: true });
+    model.folder = r"C:\Users\User\Pictures\Clack".into();
+    model.recordings_folder = r"C:\Users\User\Videos\Clack".into();
     let t = Instant::now();
     let mut sw = SettingsWindow::new(g, hwnd, model.clone()).map_err(|e| e.to_string())?;
     let _ = writeln!(rep, "settings window create: {:.1} ms", ms(t));
@@ -578,12 +595,23 @@ fn settings_scenes(g: &Gfx, out: &Path, rep: &mut String) -> Result<(), String> 
     edits.extend(click(&mut sw, "change")?);
     edits.extend(click(&mut sw, "rec-change")?);
     edits.extend(click(&mut sw, "clear")?);
-    // A changed overlay key: its reset button, then "Reset all" (asks for a second click).
+    // The overlay keys page: a changed key's reset button, then "Reset all" (asks for a
+    // second click), then back to the main page.
+    edits.extend(click(&mut sw, "overlay-keys")?);
+    let px = sw.dev_render(g, 700, 1100, 96, true).map_err(|e| e.to_string())?;
+    save_png(&out.join("s8-overlay-keys.png"), &px, 700, 1100)?;
     edits.extend(click(&mut sw, "reset-mode-key")?);
     edits.extend(click(&mut sw, "reset-all")?);
-    let px = sw.dev_render(g, 700, 2000, 96, true).map_err(|e| e.to_string())?;
-    save_png(&out.join("s8-reset-armed.png"), &px, 700, 2000)?;
+    sw.dev_scroll_to(1e6);
+    let px = sw.dev_render(g, 700, 600, 96, false).map_err(|e| e.to_string())?;
+    save_png(&out.join("s9-overlay-keys-reset-light.png"), &px, 700, 600)?;
+    sw.dev_scroll_to(0.0);
     edits.extend(click(&mut sw, "reset-all")?);
+    edits.extend(click(&mut sw, "back")?);
+    sw.dev_msg(g, WM_MOUSEMOVE, 0, 1.0, 1.0); // lays the page out again
+    if sw.dev_ctl("filename").is_none() {
+        return Err("the breadcrumb did not go back to the main page".into());
+    }
     // Text box: click at the end, type, Enter commits.
     let r = sw.dev_ctl("filename").ok_or("no text box")?;
     let end = Pt::new(r.x1 - 12.0, r.cy());
@@ -612,7 +640,7 @@ fn settings_scenes(g: &Gfx, out: &Path, rep: &mut String) -> Result<(), String> 
         Edit::PickFolder(Folder::Recordings),
         Edit::Hotkey(Slot::Screen, None),
         Edit::Hotkey(Slot::ModeNext, crate::hotkey::parse("Tab").ok()),
-        Edit::ResetShortcuts,
+        Edit::ResetOverlayKeys,
         Edit::FileName("Snip {date} {time} #{w}".into()),
         Edit::Dim(0.9),
         Edit::OpenConfigFile,
@@ -781,7 +809,7 @@ fn record_scenes(
     rep: &mut String,
 ) -> Result<(), String> {
     use crate::overlay::{Action, Btn};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_P, VK_RETURN};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_Q, VK_RETURN};
     let (shot, bw, bh, ox, oy) = backdrop;
     let full = readback(g, shot, *bw, *bh)?;
     // The overlay frame (premultiplied, mostly transparent) over the screen it shows through.
@@ -823,7 +851,7 @@ fn record_scenes(
 
     // Tool keys do nothing; Enter starts recording the area (screen coordinates).
     ov.dev_scene(Some(sel), Pt::new(sel.cx(), sel.cy()), Tool::Arrow, None, false);
-    ov.dev_msg(g, WM_KEYDOWN, VK_P.0 as usize, sel.cx(), sel.cy());
+    ov.dev_msg(g, WM_KEYDOWN, VK_Q.0 as usize, sel.cx(), sel.cy()); // the pen, rebound above
     if ov.dev_state().2 != Tool::Arrow {
         return Err("a tool key changed the tool in record mode".into());
     }
@@ -1390,6 +1418,7 @@ fn overlay_bench_run(rep: &mut String) -> Result<(), String> {
     let mut dup = crate::capture::Duplicator::default();
     dup.warm(&g);
     let mut ov = crate::overlay::Overlay::dev_live(&g).map_err(|e| e.to_string())?;
+    ov.set_keys(default_keys());
     let cfg = crate::config::Config { magnifier: true, ..Default::default() };
     let t = Instant::now();
     let cap = Capture::grab(&g, &mut dup, true).map_err(|e| e.to_string())?;

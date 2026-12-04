@@ -81,7 +81,8 @@ impl Hotkey {
     }
 }
 
-/// What a fixed overlay key does, if `hk` is one (see `overlay.rs`, `on_key`).
+/// What a fixed overlay key does, if `hk` is one (see `overlay.rs`, `on_key`). The tool keys
+/// are rebindable, so clashes with them are found by comparing shortcuts instead.
 fn overlay_reserved(hk: &Hotkey) -> Option<&'static str> {
     let ctrl = hk.has(MOD_CONTROL);
     let alt = hk.has(MOD_ALT);
@@ -93,7 +94,6 @@ fn overlay_reserved(hk: &Hotkey) -> Option<&'static str> {
         VK_RETURN => Some("saves and copies"),
         VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => Some("moves the selection"),
         VK_F4 if alt => Some("closes"),
-        _ if plain && crate::annot::TOOLS.iter().any(|t| t.key() as u32 == hk.vk) => Some("picks a tool"),
         _ if plain && colors.contains(&hk.vk) => Some("picks a color"),
         _ if plain && (k == VK_OEM_4 || k == VK_OEM_6) => Some("changes the size"),
         VK_C if ctrl && !alt => Some("saves and copies"),
@@ -386,10 +386,10 @@ mod tests {
 
     #[test]
     fn overlay_rules() {
-        for ok in ["Tab", "Ctrl+R", "Space", "M", "Shift+M", "Alt+A", "Ctrl+Shift+R", "F2", "9"] {
+        for ok in ["Tab", "Ctrl+R", "Space", "M", "R", "Shift+M", "Alt+A", "Ctrl+Shift+R", "F2", "9", "Ctrl+1"] {
             assert!(parse(ok).unwrap().check_overlay().is_ok(), "{ok} should be allowed");
         }
-        for bad in ["R", "Shift+R", "1", "8", "[", "Esc", "Enter", "Shift+Left", "Ctrl+C", "Ctrl+Shift+Z", "Ctrl+A", "Alt+F4", "Win+R"] {
+        for bad in ["1", "Shift+8", "[", "Esc", "Enter", "Shift+Left", "Ctrl+C", "Ctrl+Shift+Z", "Ctrl+A", "Alt+F4", "Win+R"] {
             assert!(parse(bad).unwrap().check_overlay().is_err(), "{bad} should be refused");
         }
     }

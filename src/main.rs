@@ -63,6 +63,7 @@ In the overlay:
   Ctrl+C / Enter    Save PNG and copy the file to the clipboard
   Ctrl+S            Save only          Esc     Close
   V P H A L R E T N B   Tools          1-8     Colors     [ ]  Size
+  (Overlay and tool keys can be changed in Settings > Overlay keys.)
   Ctrl+Z / Ctrl+Y   Undo / redo        Ctrl+A  Whole monitor
 ";
 

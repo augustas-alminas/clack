@@ -29,7 +29,7 @@ Guide for contributors and coding agents working in `clack` (**Clack** — fast,
 - `recbar.rs` — Non-activating recording control bar and four layered click-through border strips, all excluded from capture.
 - `editor/` — Post-recording editor (`mod.rs`, `model.rs`, `preview.rs`, `thumbs.rs`): playback, trim handles, cursor toggle, background export job, Save/Copy handoff.
 - `recexport.rs`, `quant.rs`, `mp4.rs`, `cursor.rs`, `pngfast.rs` — Parallel PNG encoder, frame sampling/downscaling, exact/Wu GIF quantizer with parallel LZW, Media Foundation H.264 encoder with `fast_start`, and cursor compositing.
-- `settings/` — Windows 11 Fluent settings window (`mod.rs`, `model.rs`, `fluent.rs`, `textbox.rs`, `recorder.rs`); `model::Slot` maps every shortcut (global and overlay) to its config key and default.
+- `settings/` — Windows 11 Fluent settings window (`mod.rs`, `model.rs`, `fluent.rs`, `textbox.rs`, `recorder.rs`); main page plus an "Overlay keys" sub-page; `model::Slot` maps every shortcut (global, overlay, tool) to its config key and default.
 - `updater.rs` — Native WinHTTP HTTPS update checker, Ed25519 manifest/artifact signature verification, download, and installer handoff.
 - `gfx.rs`, `theme.rs`, `icons.rs`, `art.rs` — Shared D3D11/D2D/DComp device, swap chain `Surface`, vector icons, and procedural app/tray icon (shared with `build.rs`).
 - `toast.rs`, `tray.rs`, `export.rs`, `clipboard.rs`, `config.rs`, `hotkey.rs`, `util.rs` — Status toast, tray icon/menu/folder picker/autostart/`ms-screenclip:` default-app registration, file export worker, clipboard payloads, `%APPDATA%\clack\config.toml` & `state.toml`, hotkeys.

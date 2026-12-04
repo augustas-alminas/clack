@@ -20,6 +20,7 @@ use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, ABO
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_SHIFT, VK_SNAPSHOT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::annot::TOOLS;
 use crate::capture::{self, Capture, Duplicator};
 use crate::clipboard::Payload;
 use crate::config::{self, Config, UiState};
@@ -89,14 +90,7 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 
 fn slot_index(slot: Slot) -> usize {
-    match slot {
-        Slot::Snip => 0,
-        Slot::Screen => 1,
-        Slot::Record => 2,
-        Slot::RecordStart => 3,
-        Slot::ModeNext => 4,
-        Slot::SnipRecord => 5,
-    }
+    slot.index()
 }
 
 /// RegisterHotKey id of a (global) slot.
@@ -153,8 +147,8 @@ pub struct App {
     cfg: Config,
     /// Shortcuts in effect (registered, for the global ones) and the last error, per slot
     /// (`slot_index`).
-    hotkeys: [Option<Hotkey>; 6],
-    hotkey_errors: [Option<String>; 6],
+    hotkeys: [Option<Hotkey>; ALL_SLOTS.len()],
+    hotkey_errors: [Option<String>; ALL_SLOTS.len()],
     job_seq: u64,
     pending_clip: Option<PendingClip>,
     tray: Tray,
@@ -284,7 +278,7 @@ pub fn run(start: Start) -> i32 {
             toast,
             settings: None,
             cfg,
-            hotkeys: [None; 6],
+            hotkeys: [None; ALL_SLOTS.len()],
             hotkey_errors: Default::default(),
             job_seq: 0,
             pending_clip: None,
@@ -485,11 +479,12 @@ impl App {
         Ok(())
     }
 
-    /// Puts every shortcut back to its default. A default that can't be used (taken by
-    /// another app) leaves the old shortcut in place and reports why.
-    fn reset_shortcuts(&mut self) -> Vec<(Slot, Result<(), String>)> {
+    /// Puts every overlay key back to its default. A default that can't be used leaves the
+    /// old key in place and reports why.
+    fn reset_overlay_keys(&mut self) -> Vec<(Slot, Result<(), String>)> {
         let change: Vec<Slot> = ALL_SLOTS
             .into_iter()
+            .filter(|s| !s.is_global())
             .filter(|s| s.hotkey_in(&self.cfg) != s.default_hotkey() || self.hotkey_errors[slot_index(*s)].is_some())
             .collect();
         let old: Vec<Option<Hotkey>> = change.iter().map(|s| self.hotkeys[slot_index(*s)]).collect();
@@ -513,6 +508,7 @@ impl App {
         overlay::Keys {
             mode_next: self.hotkeys[slot_index(Slot::ModeNext)],
             snip_record: self.hotkeys[slot_index(Slot::SnipRecord)],
+            tools: TOOLS.map(|t| self.hotkeys[slot_index(Slot::Tool(t))]),
         }
     }
 
@@ -535,7 +531,7 @@ impl App {
             let text = slot.config_value(&self.cfg).trim().to_string();
             if let Some(e) = self.register_slot(slot) {
                 self.tray.balloon("Clack shortcut", &e, true);
-            } else if !text.is_empty() {
+            } else if !text.is_empty() && slot.is_global() {
                 self.tray.balloon("Clack", &format!("{} is now {text}.", slot.label()), false);
             }
         }
@@ -1156,8 +1152,8 @@ impl App {
                     s.hotkey_result(slot, r);
                 }
             }
-            Edit::ResetShortcuts => {
-                let results = self.reset_shortcuts();
+            Edit::ResetOverlayKeys => {
+                let results = self.reset_overlay_keys();
                 if let Some(s) = &mut self.settings {
                     for (slot, r) in results {
                         s.hotkey_result(slot, r);
