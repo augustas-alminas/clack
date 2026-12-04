@@ -303,6 +303,40 @@ fn scenes(out: &Path, rep: &mut String) -> Result<(), String> {
             return Err("Area mode click selected something".into());
         }
         let _ = writeln!(rep, "mode bar interaction OK (window click selects, right-click restores bar, area click selects nothing)");
+
+        // Keys: the mode key cycles Area → Window; the snip / record key and the Record
+        // toggle ask the app to switch. (Modifiers come from the real keyboard here, so the
+        // snip / record key is bound to a bare key for the test.)
+        use crate::overlay::{Action, Keys};
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
+        ov.set_keys(Keys { mode_next: crate::hotkey::parse("Tab").ok(), snip_record: crate::hotkey::parse("M").ok() });
+        ov.dev_msg(&g, WM_KEYDOWN, VK_TAB.0 as usize, probe.x, probe.y);
+        if ov.dev_current_mode() != Mode::Window {
+            return Err(format!("Tab moved to {:?}, not Window", ov.dev_current_mode()));
+        }
+        ov.dev_msg(&g, WM_KEYDOWN, VK_TAB.0 as usize, probe.x, probe.y);
+        ov.dev_msg(&g, WM_KEYDOWN, VK_TAB.0 as usize, probe.x, probe.y);
+        if ov.dev_current_mode() != Mode::Area {
+            return Err("three Tabs did not wrap back to Area".into());
+        }
+        if !matches!(ov.dev_msg(&g, WM_KEYDOWN, b'M' as usize, probe.x, probe.y), Action::Switch { record: true }) {
+            return Err("the snip / record key did not ask to switch to recording".into());
+        }
+        let (_, items) = ov.dev_mode_bar(&g).ok_or("no mode bar")?;
+        let (_, rr) = items.iter().find(|(b, _)| *b == Btn::Record).copied().ok_or("no Record toggle")?;
+        ov.dev_msg(&g, WM_MOUSEMOVE, 0, rr.cx(), rr.cy());
+        ov.dev_msg(&g, WM_LBUTTONDOWN, 1, rr.cx(), rr.cy());
+        if !matches!(ov.dev_msg(&g, WM_LBUTTONUP, 0, rr.cx(), rr.cy()), Action::Switch { record: true }) {
+            return Err("the Record toggle did not ask to switch to recording".into());
+        }
+        // The Snip toggle is already on: clicking it does nothing.
+        let (_, sr) = items.iter().find(|(b, _)| *b == Btn::Snip).copied().ok_or("no Snip toggle")?;
+        ov.dev_msg(&g, WM_MOUSEMOVE, 0, sr.cx(), sr.cy());
+        ov.dev_msg(&g, WM_LBUTTONDOWN, 1, sr.cx(), sr.cy());
+        if !matches!(ov.dev_msg(&g, WM_LBUTTONUP, 0, sr.cx(), sr.cy()), Action::None) {
+            return Err("the Snip toggle acted while snipping".into());
+        }
+        let _ = writeln!(rep, "mode keys OK (Tab cycles and wraps, snip / record key and toggle ask to switch)");
     }
 
     // --- Record mode: live screen (no frozen image), record bar, frame-rate menu, Enter,
@@ -478,6 +512,8 @@ fn settings_scenes(g: &Gfx, out: &Path, rep: &mut String) -> Result<(), String> 
         screen: crate::hotkey::parse("F16").ok(),
         record: None,
         record_start: None,
+        mode_next: crate::hotkey::parse("Alt+M").ok(),
+        snip_record: crate::hotkey::parse("Ctrl+R").ok(),
         folder: "C:\\Users\\User\\Pictures\\Clack".into(),
         recordings_folder: "C:\\Users\\User\\Videos\\Clack".into(),
         file_name: "Snip {date} {time}".into(),
@@ -542,6 +578,12 @@ fn settings_scenes(g: &Gfx, out: &Path, rep: &mut String) -> Result<(), String> 
     edits.extend(click(&mut sw, "change")?);
     edits.extend(click(&mut sw, "rec-change")?);
     edits.extend(click(&mut sw, "clear")?);
+    // A changed overlay key: its reset button, then "Reset all" (asks for a second click).
+    edits.extend(click(&mut sw, "reset-mode-key")?);
+    edits.extend(click(&mut sw, "reset-all")?);
+    let px = sw.dev_render(g, 700, 2000, 96, true).map_err(|e| e.to_string())?;
+    save_png(&out.join("s8-reset-armed.png"), &px, 700, 2000)?;
+    edits.extend(click(&mut sw, "reset-all")?);
     // Text box: click at the end, type, Enter commits.
     let r = sw.dev_ctl("filename").ok_or("no text box")?;
     let end = Pt::new(r.x1 - 12.0, r.cy());
@@ -569,6 +611,8 @@ fn settings_scenes(g: &Gfx, out: &Path, rep: &mut String) -> Result<(), String> 
         Edit::PickFolder(Folder::Screenshots),
         Edit::PickFolder(Folder::Recordings),
         Edit::Hotkey(Slot::Screen, None),
+        Edit::Hotkey(Slot::ModeNext, crate::hotkey::parse("Tab").ok()),
+        Edit::ResetShortcuts,
         Edit::FileName("Snip {date} {time} #{w}".into()),
         Edit::Dim(0.9),
         Edit::OpenConfigFile,
@@ -760,6 +804,13 @@ fn record_scenes(
     let s = mon.scale;
     ov.dev_record();
     ov.dev_annots(g, Vec::new());
+    // The mode bar while picking: the toggle shows Record.
+    ov.dev_scene(None, Pt::new(mon.rect.cx(), mon.rect.cy()), Tool::Arrow, Some(Btn::Snip), false);
+    if let Some((bar, _)) = ov.dev_mode_bar(g) {
+        let crop = Rect::new(bar.x0 - 40.0 * s, bar.y0 - 10.0 * s, bar.x1 + 40.0 * s, bar.y1 + 20.0 * s).intersect(&mon.rect).unwrap().round();
+        let (px, w, h) = ov.dev_frame(g, crop).map_err(|e| e.to_string())?;
+        save_png(&out.join("r0-record-mode-bar.png"), &over(&px, crop), w, h)?;
+    }
     let sel = Rect::xywh((mon.rect.cx() - 380.0 * s).round(), (mon.rect.cy() - 220.0 * s).round(), (760.0 * s).round(), (400.0 * s).round());
     ov.dev_scene(Some(sel), Pt::new(sel.cx(), sel.cy()), Tool::Arrow, Some(Btn::RecStart), false);
     let crop = Rect::new(sel.x0 - 80.0 * s, sel.y0 - 60.0 * s, sel.x1 + 80.0 * s, sel.y1 + 130.0 * s).intersect(&mon.rect).unwrap().round();

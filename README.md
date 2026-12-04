@@ -25,10 +25,12 @@ Clack runs quietly in the system tray. Left-click the tray icon to open Settings
 
 Four global shortcuts can be customized or turned off in **Settings** — any key works, including bare `F13`–`F24` macro keys:
 
-- **Snip** (default `Win+Shift+A`): freeze the screen, pick an area/window/monitor, annotate, and save/copy. Pressing the shortcut again closes the overlay.
+- **Snip** (default `Win+Shift+A`): freeze the screen, pick an area/window/monitor, annotate, and save/copy. Pressing the shortcut again closes the overlay; pressing it in the recording area picker switches to snipping.
 - **Capture screen** (off by default): immediately save and copy the monitor under the cursor with no overlay.
-- **Record** (off by default): show or hide the live recording area picker; while recording, stop and discard.
+- **Record** (off by default): show or hide the live recording area picker (in an open snip, switch to recording); while recording, stop and discard.
 - **Start / stop recording** (off by default): start recording the selected area (or what the cursor points at); while recording, stop and open the editor.
+
+Two keys inside the overlay can be changed there too: **Switch capture mode** (default `Tab`) and **Switch snip / record** (default `Ctrl+R`). Every shortcut has a reset button next to it, and **Reset all shortcuts** puts them all back to their defaults.
 
 **Win+Shift+S (Windows 11):** Windows reserves this shortcut and opens the default `ms-screenclip:` app on it. To make that Clack instead of Snipping Tool, click **Set up…** next to **Win+Shift+S** in Settings and choose Clack for **MS-SCREENCLIP** on the Windows default apps page that opens. The same choice applies to `Print Screen` when Windows is set to open screen capture with it.
 
@@ -49,7 +51,9 @@ clack --quit         # quit the running instance
 
 | Input | Action |
 | --- | --- |
-| Mode bar (top) | **Area** (drag), **Window** (click a window), **Screen** (click a monitor) |
+| Mode bar (top) | **Snip** / **Record** toggle, then **Area** (drag), **Window** (click a window), **Screen** (click a monitor) |
+| `Tab` / `Shift+Tab` | Next / previous capture mode (Area, Window, Screen) |
+| `Ctrl+R` | Switch between snipping and recording, keeping the selected area (annotations are dropped) |
 | Drag | Select an area (in any mode) |
 | Right-click | Clear the selection (restores the mode bar), or close |
 | Drag handles / edges | Resize the selection |
@@ -65,7 +69,7 @@ clack --quit         # quit the running instance
 
 ## Screen Recording (GIF & MP4)
 
-1. **Pick an area:** Trigger **Record** (or tray → **Record**) to open the live overlay. Drag an area or click a window/monitor on a single display, choose the capture frame rate (15–60 fps), and click **Record** (or press `Enter` / double-click).
+1. **Pick an area:** Trigger **Record** (or tray → **Record**, or the record toggle / `Ctrl+R` in a snip) to open the live overlay. Drag an area or click a window/monitor on a single display, choose the capture frame rate (15–60 fps), and click **Record** (or press `Enter` / double-click).
 2. **Record:** A red border marks the area alongside a compact floating bar (Stop, Pause/Resume, elapsed time, stream size, and two-click Discard). Both the border and bar are excluded from capture, and the mouse cursor is recorded on a separate track so you can toggle it later.
 3. **Trim & export:** Stopping opens the editor with frame-accurate playback, a filmstrip with trim handles, a **Cursor** toggle, **GIF** or **MP4** export, frame rate, and output scaling. Background export starts automatically as soon as your settings settle so the output file size is shown live and saving is fast.
 4. **Save or copy:** **Save** writes to your recordings folder (default `Videos\Clack`); **Copy** also puts the file on the clipboard. The editor closes behind a confirmation toast (click the toast to reveal the file in Explorer).

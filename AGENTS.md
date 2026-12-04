@@ -22,14 +22,14 @@ Guide for contributors and coding agents working in `clack` (**Clack** — fast,
 - `main.rs` — CLI argument dispatch (including `ms-screenclip:` launches from Win+Shift+S), Per-Monitor-V2 DPI awareness, single-instance mutex (`Local\clack.single-instance`), command forwarding (`WM_COMMAND_FROM_CLI`).
 - `app.rs` — Hidden message window, message pump with config-directory watch, global hotkeys (Snip, Capture screen, Record, Start / stop recording), tray wiring, settings edits, export → clipboard → toast flow, recording flow, and updater lifecycle. App state lives in a thread-local `RefCell`; modal loops (tray menu, folder picker) must run outside the borrow.
 - `capture.rs` — Per-output DXGI Desktop Duplication with staging copy across adapters, GDI fallback, monitor/window enumeration, and direct `grab_monitor` capture-screen path.
-- `overlay.rs` — One-window-per-monitor selection & annotation overlay, mode bar (Area / Window / Screen), toolbar, popover, non-stalling magnifier (`ColorProbe`), and live record area picker. Every visible element must be included in `elements()` for dirty-screen tracking.
+- `overlay.rs` — One-window-per-monitor selection & annotation overlay, mode bar (Snip / Record toggle, Area / Window / Screen; rebindable keys), toolbar, popover, non-stalling magnifier (`ColorProbe`), and live record area picker. Every visible element must be included in `elements()` for dirty-screen tracking.
 - `annot.rs` — Capture-pixel annotation model and Direct2D rendering shared between overlay and export.
 - `record.rs` — Monitor-scoped recording thread with its own D3D11 device, kept-open Desktop Duplication, dirty-rect copies, CPU rotation, and separate cursor track.
 - `recfile.rs` — Lossless change-rectangle temp stream (`CLACKRC1`, 32×32 tiles, adaptive LZ4/QOI, bounded key frames, `FILE_FLAG_DELETE_ON_CLOSE`) and seeking `Player`.
 - `recbar.rs` — Non-activating recording control bar and four layered click-through border strips, all excluded from capture.
 - `editor/` — Post-recording editor (`mod.rs`, `model.rs`, `preview.rs`, `thumbs.rs`): playback, trim handles, cursor toggle, background export job, Save/Copy handoff.
 - `recexport.rs`, `quant.rs`, `mp4.rs`, `cursor.rs`, `pngfast.rs` — Parallel PNG encoder, frame sampling/downscaling, exact/Wu GIF quantizer with parallel LZW, Media Foundation H.264 encoder with `fast_start`, and cursor compositing.
-- `settings/` — Windows 11 Fluent settings window (`mod.rs`, `model.rs`, `fluent.rs`, `textbox.rs`, `recorder.rs`).
+- `settings/` — Windows 11 Fluent settings window (`mod.rs`, `model.rs`, `fluent.rs`, `textbox.rs`, `recorder.rs`); `model::Slot` maps every shortcut (global and overlay) to its config key and default.
 - `updater.rs` — Native WinHTTP HTTPS update checker, Ed25519 manifest/artifact signature verification, download, and installer handoff.
 - `gfx.rs`, `theme.rs`, `icons.rs`, `art.rs` — Shared D3D11/D2D/DComp device, swap chain `Surface`, vector icons, and procedural app/tray icon (shared with `build.rs`).
 - `toast.rs`, `tray.rs`, `export.rs`, `clipboard.rs`, `config.rs`, `hotkey.rs`, `util.rs` — Status toast, tray icon/menu/folder picker/autostart/`ms-screenclip:` default-app registration, file export worker, clipboard payloads, `%APPDATA%\clack\config.toml` & `state.toml`, hotkeys.

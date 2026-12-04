@@ -32,7 +32,7 @@ use crate::icons::Icon;
 use crate::updater::UpdateState;
 use crate::util::{ease_out_cubic, hiword, loword, utf16, Color, Pt, Rect};
 use fluent::{State, Theme};
-pub use model::{Edit, Field, Folder, Model, Slot, SLOTS};
+pub use model::{Edit, Field, Folder, Model, Slot, ALL_SLOTS, SLOTS};
 use textbox::TextBox;
 
 pub use recorder::WM_REC;
@@ -40,7 +40,10 @@ pub use recorder::WM_REC;
 const TIMER_CARET: usize = 1;
 const TIMER_COMMIT: usize = 2;
 const TIMER_REC: usize = 3;
+const TIMER_RESET: usize = 4;
 const REC_TIMEOUT_MS: u32 = 15_000;
+/// How long "Reset all" waits for the confirming second click.
+const RESET_CONFIRM_MS: u32 = 4_000;
 
 /// Client size the window opens with (96-DPI pixels) and its minimum.
 const OPEN_W: f32 = 700.0;
@@ -56,6 +59,9 @@ const WINDOW_STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 enum Id {
     Hotkey(Slot),
     Clear(Slot),
+    /// Back to the slot's default.
+    Reset(Slot),
+    ResetAll,
     OpenFolder(Folder),
     ChangeFolder(Folder),
     FileName,
@@ -194,6 +200,8 @@ pub struct SettingsWindow {
     caret_on: bool,
     recording: Option<Slot>,
     rec_mods: HOT_KEY_MODIFIERS,
+    /// "Reset all" was clicked once and waits for the confirming click.
+    reset_armed: bool,
     drag: Drag,
     texts: RefCell<Texts>,
     out: Vec<Edit>,
@@ -238,6 +246,7 @@ impl SettingsWindow {
             caret_on: true,
             recording: None,
             rec_mods: HOT_KEY_MODIFIERS(0),
+            reset_armed: false,
             drag: Drag::None,
             texts: RefCell::new(Texts::default()),
             out: Vec::new(),
@@ -280,6 +289,7 @@ impl SettingsWindow {
     pub fn hide(&mut self, g: &Gfx) {
         self.commit_text();
         self.stop_recording();
+        self.disarm_reset();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_CARET);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -503,8 +513,36 @@ impl SettingsWindow {
                 Kind::Hotkey(Slot::RecordStart),
             ),
         ]);
+        let overlay_keys = vec![
+            Row::new(
+                Icon::Area,
+                "Switch capture mode",
+                hk_desc(Slot::ModeNext, "Cycle Area, Window and Screen in the overlay; add Shift to go back"),
+                Kind::Hotkey(Slot::ModeNext),
+            ),
+            Row::new(
+                Icon::Camera,
+                "Switch snip / record",
+                hk_desc(Slot::SnipRecord, "Switch the overlay between snipping and recording, keeping the selected area"),
+                Kind::Hotkey(Slot::SnipRecord),
+            ),
+            Row::new(
+                Icon::Undo,
+                "Reset all shortcuts",
+                vec![(
+                    if self.reset_armed {
+                        "Click again to put every shortcut above back to its default".into()
+                    } else {
+                        "Put every shortcut above back to its default".into()
+                    },
+                    if self.reset_armed { Line::Accent } else { Line::Normal },
+                )],
+                Kind::ResetAll,
+            ),
+        ];
         vec![
             ("Shortcuts", shortcuts),
+            ("Overlay keys", overlay_keys),
             (
                 "Saving",
                 vec![
@@ -634,17 +672,14 @@ impl SettingsWindow {
         let ch = 32.0 * s;
         // Control size first: the text gets the rest.
         let cw = match row.kind {
-            Kind::Hotkey(slot) => {
-                let bw = self.hotkey_box_w(g, slot);
-                let clear = if self.model.hotkey(slot).is_some() && self.recording != Some(slot) { 36.0 * s } else { 0.0 };
-                bw + clear
-            }
+            Kind::Hotkey(slot) => self.hotkey_box_w(g, slot) + self.hotkey_extras(slot).len() as f32 * 36.0 * s,
             Kind::Folder(_) => self.button_w(g, "Open") + 8.0 * s + self.button_w(g, "Change…"),
             Kind::FileName => 240.0 * s,
             Kind::Toggle(_) => self.text_w(g, "Off", 14.0 * s, W_REGULAR).max(self.text_w(g, "On", 14.0 * s, W_REGULAR)) + 12.0 * s + 40.0 * s,
             Kind::Slider(_) => 200.0 * s + 12.0 * s + 48.0 * s,
             Kind::UpdateAction => self.button_w(g, self.update_button().0),
             Kind::Screenclip => self.button_w(g, self.screenclip_button()),
+            Kind::ResetAll => self.button_w(g, "Reset all").max(self.button_w(g, "Confirm reset")),
         };
         let cx1 = x1 - pad;
         let cx0 = cx1 - cw;
@@ -689,9 +724,11 @@ impl SettingsWindow {
             Kind::Hotkey(slot) => {
                 let bw = self.hotkey_box_w(g, slot);
                 let box_r = crect(cx1 - bw, bw);
-                if self.model.hotkey(slot).is_some() && self.recording != Some(slot) {
-                    let cr = crect(box_r.x0 - 36.0 * s, 32.0 * s);
-                    p.ctls.push(Ctl { id: Id::Clear(slot), r: cr, part: cr });
+                let extras = self.hotkey_extras(slot);
+                let n = extras.len() as f32;
+                for (i, id) in extras.into_iter().enumerate() {
+                    let r = crect(box_r.x0 - 36.0 * s * (n - i as f32), 32.0 * s);
+                    p.ctls.push(Ctl { id, r, part: r });
                 }
                 p.ctls.push(Ctl { id: Id::Hotkey(slot), r: box_r, part: box_r });
             }
@@ -725,8 +762,28 @@ impl SettingsWindow {
                 let r = crect(cx1 - cw, cw);
                 p.ctls.push(Ctl { id: Id::Screenclip, r, part: r });
             }
+            Kind::ResetAll => {
+                let r = crect(cx1 - cw, cw);
+                p.ctls.push(Ctl { id: Id::ResetAll, r, part: r });
+            }
         }
         h
+    }
+
+    /// Small buttons left of a shortcut box, left to right: back to the default (when it
+    /// differs and isn't simply "off", which Clear does), and Clear.
+    fn hotkey_extras(&self, slot: Slot) -> Vec<Id> {
+        let mut v = Vec::new();
+        if self.recording == Some(slot) {
+            return v;
+        }
+        if slot.default_hotkey().is_some() && self.model.is_custom(slot) {
+            v.push(Id::Reset(slot));
+        }
+        if self.model.hotkey(slot).is_some() {
+            v.push(Id::Clear(slot));
+        }
+        v
     }
 
     fn screenclip_button(&self) -> &'static str {
@@ -919,35 +976,12 @@ impl SettingsWindow {
             }
             Id::UpdateAction => {
                 let (label, enabled, accent) = self.update_button();
-                if accent && enabled {
-                    let fill = if st.pressed {
-                        t.accent_pressed
-                    } else if st.hover {
-                        t.accent_hover
-                    } else {
-                        t.accent
-                    };
-                    g.fill_rrect(c.r, fluent::RADIUS * s, fill);
-                    let l = self.layout(g, label, 14.0 * s, W_SEMIBOLD, 0.0, Mode::Line);
-                    let (lw, lh) = layout_size(&l);
-                    g.draw_layout(
-                        &l,
-                        Pt::new((c.r.cx() - lw * 0.5).round(), (c.r.cy() - lh * 0.5).round()),
-                        t.on_accent,
-                    );
-                } else if enabled {
-                    fluent::button(g, t, c.r, label, st, s);
-                } else {
-                    g.fill_rrect(c.r, fluent::RADIUS * s, t.control.alpha(0.55));
-                    g.stroke_rrect(c.r.inflate(-0.5), fluent::RADIUS * s, 1.0, t.stroke_top);
-                    let l = self.layout(g, label, 14.0 * s, W_REGULAR, 0.0, Mode::Line);
-                    let (lw, lh) = layout_size(&l);
-                    g.draw_layout(
-                        &l,
-                        Pt::new((c.r.cx() - lw * 0.5).round(), (c.r.cy() - lh * 0.5).round()),
-                        t.disabled,
-                    );
-                }
+                self.draw_action_button(g, c.r, label, st, enabled, accent);
+            }
+            Id::Reset(_) => fluent::subtle_icon_button(g, t, c.r, Icon::Undo, st, s),
+            Id::ResetAll => {
+                let label = if self.reset_armed { "Confirm reset" } else { "Reset all" };
+                self.draw_action_button(g, c.r, label, st, self.model.any_custom(), self.reset_armed);
             }
             Id::Screenclip => fluent::button(g, t, c.r, self.screenclip_button(), st, s),
             Id::ConfigLink => {
@@ -961,6 +995,33 @@ impl SettingsWindow {
                     g.line(Pt::new(c.r.x0, y), Pt::new(c.r.x1, y), 1.0, color);
                 }
             }
+        }
+    }
+
+    /// A push button that can be the accent (primary) one or disabled.
+    fn draw_action_button(&self, g: &Gfx, r: Rect, label: &str, st: State, enabled: bool, accent: bool) {
+        let t = &self.theme;
+        let s = self.s();
+        if accent && enabled {
+            let fill = if st.pressed {
+                t.accent_pressed
+            } else if st.hover {
+                t.accent_hover
+            } else {
+                t.accent
+            };
+            g.fill_rrect(r, fluent::RADIUS * s, fill);
+            let l = self.layout(g, label, 14.0 * s, W_SEMIBOLD, 0.0, Mode::Line);
+            let (lw, lh) = layout_size(&l);
+            g.draw_layout(&l, Pt::new((r.cx() - lw * 0.5).round(), (r.cy() - lh * 0.5).round()), t.on_accent);
+        } else if enabled {
+            fluent::button(g, t, r, label, st, s);
+        } else {
+            g.fill_rrect(r, fluent::RADIUS * s, t.control.alpha(0.55));
+            g.stroke_rrect(r.inflate(-0.5), fluent::RADIUS * s, 1.0, t.stroke_top);
+            let l = self.layout(g, label, 14.0 * s, W_REGULAR, 0.0, Mode::Line);
+            let (lw, lh) = layout_size(&l);
+            g.draw_layout(&l, Pt::new((r.cx() - lw * 0.5).round(), (r.cy() - lh * 0.5).round()), t.disabled);
         }
     }
 
@@ -1190,11 +1251,30 @@ impl SettingsWindow {
     }
 
     fn activate(&mut self, id: Id, by_key: Option<u32>) {
+        if id != Id::ResetAll {
+            self.disarm_reset();
+        }
         match id {
             Id::Hotkey(slot) => self.start_recording(slot, by_key),
             Id::Clear(slot) => {
                 self.errors.remove(&slot);
                 self.out.push(Edit::Hotkey(slot, None));
+            }
+            Id::Reset(slot) => {
+                self.errors.remove(&slot);
+                self.out.push(Edit::Hotkey(slot, slot.default_hotkey()));
+            }
+            Id::ResetAll => {
+                if self.reset_armed {
+                    self.disarm_reset();
+                    self.out.push(Edit::ResetShortcuts);
+                } else if self.model.any_custom() {
+                    self.reset_armed = true;
+                    unsafe {
+                        SetTimer(Some(self.hwnd), TIMER_RESET, RESET_CONFIRM_MS, None);
+                    }
+                    self.relayout();
+                }
             }
             Id::OpenFolder(f) => self.out.push(Edit::OpenFolder(f)),
             Id::ChangeFolder(f) => self.out.push(Edit::PickFolder(f)),
@@ -1224,6 +1304,17 @@ impl SettingsWindow {
             Id::FileName | Id::Dim | Id::Toast => {}
         }
         self.invalidate();
+    }
+
+    /// Drops a pending "Reset all" confirmation.
+    fn disarm_reset(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_RESET);
+        }
+        if self.reset_armed {
+            self.reset_armed = false;
+            self.relayout();
+        }
     }
 
     fn set_slider(&mut self, id: Id, frac: f32, commit: bool) {
@@ -1451,7 +1542,7 @@ impl SettingsWindow {
                     if clear_key {
                         self.end_recording();
                         self.out.push(Edit::Hotkey(slot, None));
-                    } else if let Err(e) = hk.check_recorded() {
+                    } else if let Err(e) = slot.check(&hk) {
                         // Keep listening; show why this one doesn't work.
                         self.errors.insert(slot, e);
                         recorder::rearm();
@@ -1532,6 +1623,7 @@ impl SettingsWindow {
                 if loword(wp.0 as isize) as u32 == WA_INACTIVE {
                     // Never keep the keyboard hook when the user moves elsewhere.
                     self.stop_recording();
+                    self.disarm_reset();
                     if let Drag::Text | Drag::Slider(_) = self.drag {
                         self.drag = Drag::None;
                     }
@@ -1581,6 +1673,7 @@ impl SettingsWindow {
                     }
                     TIMER_COMMIT => self.commit_text(),
                     TIMER_REC => self.stop_recording(),
+                    TIMER_RESET => self.disarm_reset(),
                     _ => {}
                 }
                 Some(LRESULT(0))
@@ -1866,6 +1959,7 @@ enum Kind {
     Slider(Id),
     UpdateAction,
     Screenclip,
+    ResetAll,
 }
 
 struct Row {
@@ -1948,6 +2042,10 @@ impl SettingsWindow {
             "record" => Id::Hotkey(Slot::Record),
             "record-start" => Id::Hotkey(Slot::RecordStart),
             "clear" => Id::Clear(Slot::Screen),
+            "mode-key" => Id::Hotkey(Slot::ModeNext),
+            "snip-record-key" => Id::Hotkey(Slot::SnipRecord),
+            "reset-mode-key" => Id::Reset(Slot::ModeNext),
+            "reset-all" => Id::ResetAll,
             "open" => Id::OpenFolder(Folder::Screenshots),
             "change" => Id::ChangeFolder(Folder::Screenshots),
             "rec-open" => Id::OpenFolder(Folder::Recordings),

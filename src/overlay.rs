@@ -5,7 +5,8 @@
 //! The same overlay picks the area of a screen recording (`begin_record`): then nothing is
 //! frozen (the live screen shows through, dimmed outside the area), the area stays on one
 //! monitor, there are no annotation tools, and the toolbar is the record bar (Record, frame
-//! rate, close).
+//! rate, close). The mode bar's snip / record toggle switches an open overlay between the two
+//! (`switch_kind`; the app supplies the new capture).
 //!
 //! State lives in overlay coordinates (physical pixels relative to the virtual-desktop
 //! origin); each window draws its own monitor's part. Every frame the scene is described as
@@ -33,6 +34,7 @@ use crate::annot::{Annot, Mosaic, Shape, Tool, TOOLS};
 use crate::capture::Capture;
 use crate::config::{Config, UiState};
 use crate::gfx::{layout_size, Align, Gfx, Surface, W_MEDIUM, W_SEMIBOLD};
+use crate::hotkey::Hotkey;
 use crate::icons::Icon;
 use crate::theme::{self, ACCENT};
 use crate::util::{ease_out_cubic, hiword, loword, Color, Pt, Rect};
@@ -57,6 +59,9 @@ pub enum Btn {
     Swatch(usize),
     Size(usize),
     Mode(Mode),
+    /// Mode bar toggle: snip a picture / record the screen.
+    Snip,
+    Record,
     /// Record bar: start recording.
     RecStart,
     /// Record bar: frame-rate menu, and one of its choices.
@@ -89,6 +94,15 @@ pub enum Mode {
 
 pub const MODES: [Mode; 3] = [Mode::Area, Mode::Window, Mode::Screen];
 
+/// The overlay's rebindable keys (the app validates them; `None` = off).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Keys {
+    /// Cycles Area → Window → Screen; with Shift added, backwards.
+    pub mode_next: Option<Hotkey>,
+    /// Switches between snipping and recording.
+    pub snip_record: Option<Hotkey>,
+}
+
 impl Mode {
     pub fn id(self) -> &'static str {
         match self {
@@ -120,6 +134,12 @@ impl Mode {
             Mode::Window => Icon::Window,
             Mode::Screen => Icon::Monitor,
         }
+    }
+    /// The next mode in bar order (`back`: the previous one), wrapping around.
+    pub fn cycle(self, back: bool) -> Mode {
+        let i = MODES.iter().position(|m| *m == self).unwrap_or(0);
+        let n = MODES.len();
+        MODES[if back { (i + n - 1) % n } else { (i + 1) % n }]
     }
 }
 
@@ -280,7 +300,9 @@ struct Toolbar {
 struct ModeBar {
     rect: Rect,
     items: Vec<(Btn, Rect)>,
-    sep: f32,
+    seps: Vec<f32>,
+    /// Track behind the snip / record toggle.
+    kind: Rect,
 }
 
 /// What the app should do after the overlay handled an event.
@@ -293,6 +315,9 @@ pub enum Action {
     /// Record mode: start recording `region`. All rectangles in screen coordinates; `monitor`
     /// and `work` are the monitor the area lies on, `scale` its DPI scale.
     Record { region: Rect, monitor: Rect, work: Rect, scale: f32, fps: u32 },
+    /// Switch to recording (`record`) or to snipping; the app makes the capture the other
+    /// kind needs and calls `switch_kind`.
+    Switch { record: bool },
 }
 
 pub struct Overlay {
@@ -337,6 +362,7 @@ pub struct Overlay {
     /// Picking the area of a screen recording (see the module docs).
     record: bool,
     rec_fps: u32,
+    keys: Keys,
     /// Monitor the mode bar sits on (where the snip started).
     bar_mon: Rect,
     bar_scale: f32,
@@ -402,6 +428,7 @@ impl Overlay {
             mode: Mode::from_id(&ui.mode),
             record: false,
             rec_fps: if REC_FPS.contains(&ui.rec_fps) { ui.rec_fps } else { 30 },
+            keys: Keys::default(),
             bar_mon: Rect::default(),
             bar_scale: 1.0,
             annot_version: 0,
@@ -533,6 +560,58 @@ impl Overlay {
 
     pub fn is_record(&self) -> bool {
         self.record
+    }
+
+    /// The rebindable keys (set before showing; also updates the tooltips).
+    pub fn set_keys(&mut self, keys: Keys) {
+        self.keys = keys;
+    }
+
+    /// Switches the open overlay between snipping and recording, keeping the selected area
+    /// (clipped to one monitor for a recording; annotations don't carry over). `cap` is what
+    /// the new kind needs: a fresh capture for a snip, `Capture::layout` for a recording.
+    pub fn switch_kind(&mut self, g: &Gfx, cap: Capture, record: bool) -> Result<()> {
+        if !self.visible || self.closing.is_some() || self.record == record {
+            return Ok(());
+        }
+        self.release_mouse();
+        self.cancel_drag();
+        self.commit_text();
+        if record {
+            self.annots.clear();
+            self.history.clear();
+            self.future.clear();
+            self.current = None;
+            self.text = None;
+            self.hover_text = None;
+            self.annot_version += 1;
+            self.sel = self.sel.and_then(|r| r.intersect(&cap.monitor_at(r.center()).rect)).filter(|r| r.w() >= 2.0 && r.h() >= 2.0);
+        }
+        self.record = record;
+        self.popover = false;
+        self.mosaic = None;
+        if record {
+            self.probe = None;
+            self.shot = None;
+        } else {
+            self.probe = ColorProbe::new(g, &cap.shot);
+            self.shot = Some(cap.shot.clone());
+        }
+        self.cap = Some(cap);
+        if self.sel.is_some() {
+            self.toolbar_at = Some(now()); // the other toolbar slides in
+        }
+        let affinity = if record { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+        for s in &mut self.screens {
+            s.key = None;
+            unsafe {
+                let _ = SetWindowDisplayAffinity(s.hwnd, affinity);
+            }
+        }
+        self.update_snap();
+        self.update_loupe_color(g);
+        self.invalidate();
+        Ok(())
     }
 
     /// Record mode: the monitor (screen coordinates) the recording will be on, as far as
@@ -947,8 +1026,9 @@ impl Overlay {
         Some((r, items))
     }
 
-    /// Mode bar: Area · Window · Screen | Close, top centre of the monitor the snip started
-    /// on. Shown until something is selected (and hidden while dragging a new area).
+    /// Mode bar: Snip / Record | Area · Window · Screen | Close, top centre of the monitor the
+    /// overlay opened on. Shown until something is selected (and hidden while dragging a new
+    /// area).
     fn mode_bar(&self, g: &Gfx) -> Option<ModeBar> {
         if self.sel.is_some() || self.closing.is_some() || self.cap.is_none() || matches!(self.drag, Drag::Select { moved: true, .. }) {
             return None;
@@ -958,34 +1038,46 @@ impl Overlay {
         let gap = (2.0 * s).round();
         let pad = (6.0 * s).round();
         let sep = (13.0 * s).round();
+        let seg = (38.0 * s).round();
+        let inset = (2.0 * s).round();
         let mut widths = Vec::new();
         for m in MODES {
             widths.push((Btn::Mode(m), (12.0 * s + 18.0 * s + 8.0 * s + self.text_w(g, m.label(), 13.0 * s) + 14.0 * s).round()));
         }
         let modes_w: f32 = widths.iter().map(|(_, w)| *w).sum::<f32>() + gap * (MODES.len() as f32 - 1.0);
-        let width = pad * 2.0 + modes_w + gap + sep + gap + btn;
+        let kind_w = seg * 2.0 + inset * 2.0;
+        let width = pad * 2.0 + kind_w + gap + sep + gap + modes_w + gap + sep + gap + btn;
         let height = btn + pad * 2.0;
         let rect = Rect::xywh((self.bar_mon.cx() - width * 0.5).round(), (self.bar_mon.y0 + 14.0 * s).round(), width, height);
         let mut items = Vec::new();
+        let mut seps = Vec::new();
         let mut x = rect.x0 + pad;
         let y = rect.y0 + pad;
+        let kind = Rect::xywh(x, y, kind_w, btn);
+        let inner = kind.inflate(-inset);
+        items.push((Btn::Snip, Rect::xywh(inner.x0, inner.y0, seg, inner.h())));
+        items.push((Btn::Record, Rect::xywh(inner.x0 + seg, inner.y0, seg, inner.h())));
+        x += kind_w + gap;
+        seps.push((x + sep * 0.5 - gap * 0.5).round() + 0.5);
+        x += sep + gap;
         for (b, w) in widths {
             items.push((b, Rect::xywh(x, y, w, btn)));
             x += w + gap;
         }
-        let sep_x = (x + sep * 0.5 - gap * 0.5).round() + 0.5;
+        seps.push((x + sep * 0.5 - gap * 0.5).round() + 0.5);
         x += sep + gap;
         items.push((Btn::Close, Rect::xywh(x, y, btn, btn)));
-        Some(ModeBar { rect, items, sep: sep_x })
+        Some(ModeBar { rect, items, seps, kind })
     }
 
-    /// Bar bounds without measuring text (cheap, for hit tests in hot paths).
+    /// Bar bounds without measuring text (cheap, for hit tests in hot paths); at least as
+    /// wide as the bar.
     fn mode_bar_rect(&self) -> Option<Rect> {
         if self.sel.is_some() || self.closing.is_some() || self.cap.is_none() {
             return None;
         }
         let s = self.bar_scale;
-        let w = 420.0 * s;
+        let w = 520.0 * s;
         Some(Rect::xywh(self.bar_mon.cx() - w * 0.5, self.bar_mon.y0 + 14.0 * s, w, 46.0 * s))
     }
 
@@ -1562,6 +1654,12 @@ impl Overlay {
                 self.mode = m;
                 self.update_snap();
             }
+            Btn::Snip | Btn::Record => {
+                let record = b == Btn::Record;
+                if record != self.record {
+                    return Action::Switch { record };
+                }
+            }
             Btn::RecStart => return self.record_action(),
             Btn::Fps => self.popover = !self.popover,
             Btn::FpsOpt(f) => {
@@ -1583,6 +1681,23 @@ impl Overlay {
 
         if self.text.is_some() {
             return self.on_text_key(g, vk, ctrl, shift);
+        }
+
+        let key = vk.0 as u32;
+        if self.keys.snip_record.is_some_and(|k| k.matches(key, ctrl, shift, alt)) {
+            return (true, Action::Switch { record: !self.record });
+        }
+        if let Some(k) = self.keys.mode_next {
+            let back = !k.has(MOD_SHIFT) && k.with_shift_toggled().matches(key, ctrl, shift, alt);
+            if back || k.matches(key, ctrl, shift, alt) {
+                // Only while the mode bar is up: with an area selected the mode does nothing.
+                if self.sel.is_none() && !matches!(self.drag, Drag::Select { moved: true, .. }) {
+                    self.mode = self.mode.cycle(back);
+                    self.update_snap();
+                    self.invalidate();
+                }
+                return (true, Action::None);
+            }
         }
 
         let arrow = matches!(vk, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN);
@@ -1998,6 +2113,17 @@ impl Overlay {
             }
     }
 
+    /// Tooltip label and key for a button; the rebindable keys come from `keys`.
+    fn tooltip(&self, b: Btn) -> (&'static str, String) {
+        let (label, key) = tooltip_fixed(b);
+        let bound = match b {
+            Btn::Mode(_) => self.keys.mode_next,
+            Btn::Snip | Btn::Record => self.keys.snip_record,
+            _ => return (label, key.to_string()),
+        };
+        (label, bound.map(|k| k.text()).unwrap_or_default())
+    }
+
     fn tooltip_on(&self) -> bool {
         self.hover.is_some() && self.pressed.is_none() && secs(self.hover_since) > TOOLTIP_DELAY
     }
@@ -2010,7 +2136,7 @@ impl Overlay {
         let mut v = Vec::new();
         let dim_q = (self.dim_alpha() * 1000.0) as i32;
         let close_q = self.closing.map(|c| (secs(c) / CLOSE_FADE * 100.0).min(100.0) as i32);
-        v.push((b, hash((0u8, dim_q, close_q))));
+        v.push((b, hash((0u8, dim_q, close_q, self.record))));
         let editing = matches!(self.drag, Drag::None | Drag::Button(_) | Drag::Resize { .. } | Drag::Move { .. });
         if let Some(r) = self.active_rect().or(self.snap) {
             let handles = self.sel.is_some() && editing && self.closing.is_none();
@@ -2047,7 +2173,7 @@ impl Overlay {
             }
             if let Some(bar) = self.mode_bar(g) {
                 let area = bar.rect.inflate(16.0 * self.bar_scale).union(&bar.rect.inflate(48.0 * self.bar_scale));
-                v.push((area, hash((6u8, rk(bar.rect), self.mode, self.hover, self.pressed, self.tooltip_on()))));
+                v.push((area, hash((6u8, rk(bar.rect), self.mode, self.record, self.hover, self.pressed, self.tooltip_on()))));
             }
             if let Some(t) = self.size_flash {
                 let a = ((1.0 - (secs(t) / 0.7).clamp(0.0, 1.0)) * 100.0) as i32;
@@ -2298,11 +2424,36 @@ impl Overlay {
     fn draw_mode_bar(&self, g: &Gfx, bar: &ModeBar) {
         let s = self.bar_scale;
         g.panel(bar.rect, 11.0 * s, s);
-        g.line(Pt::new(bar.sep, bar.rect.y0 + 12.0 * s), Pt::new(bar.sep, bar.rect.y1 - 12.0 * s), 1.0, theme::SEPARATOR);
+        for x in &bar.seps {
+            g.line(Pt::new(*x, bar.rect.y0 + 12.0 * s), Pt::new(*x, bar.rect.y1 - 12.0 * s), 1.0, theme::SEPARATOR);
+        }
         let brad = 7.0 * s;
+        // Snip / record: a segmented control, so it reads as "what" next to the modes' "how".
+        g.fill_rrect(bar.kind, brad, theme::HOVER);
         for (b, r) in &bar.items {
             let hovered = self.hover == Some(*b);
             let pressed = self.pressed == Some(*b) && hovered;
+            if matches!(b, Btn::Snip | Btn::Record) {
+                let on = (*b == Btn::Record) == self.record;
+                let rad = brad - 2.0 * s;
+                if on {
+                    g.fill_rrect(*r, rad, Color::hexa(0xFFFFFF, 0.16));
+                } else if pressed {
+                    g.fill_rrect(*r, rad, theme::HOVER);
+                } else if hovered {
+                    g.fill_rrect(*r, rad, Color::hexa(0xFFFFFF, 0.05));
+                }
+                let fg = if on || hovered { theme::TEXT } else { theme::TEXT_DIM };
+                if *b == Btn::Snip {
+                    g.icon(Icon::Camera, r.center(), 18.0 * s, fg);
+                } else {
+                    g.icon(Icon::Video, r.center(), 18.0 * s, fg);
+                    if on {
+                        g.fill_circle(Pt::new(r.center().x - 2.25 * s, r.center().y), 1.75 * s, theme::ERROR);
+                    }
+                }
+                continue;
+            }
             let active = matches!(b, Btn::Mode(m) if *m == self.mode);
             if active {
                 g.fill_rrect(*r, brad, ACCENT);
@@ -2324,8 +2475,8 @@ impl Overlay {
         }
         if let (Some(b), true) = (self.hover, self.tooltip_on()) {
             if let Some((_, r)) = bar.items.iter().find(|(x, _)| *x == b) {
-                let (label, key) = tooltip(b);
-                self.draw_tooltip(g, bar.rect, true, *r, label, key, s);
+                let (label, key) = self.tooltip(b);
+                self.draw_tooltip(g, bar.rect, true, *r, label, &key, s);
             }
         }
     }
@@ -2471,8 +2622,8 @@ impl Overlay {
         // Tooltip after a short hover.
         if let (Some(b), true) = (self.hover, self.tooltip_on()) {
             if let Some((_, r)) = tb.items.iter().find(|(x, _)| *x == b) {
-                let (label, key) = tooltip(b);
-                self.draw_tooltip(g, tb.rect, tb.below && !self.popover, *r, label, key, s);
+                let (label, key) = self.tooltip(b);
+                self.draw_tooltip(g, tb.rect, tb.below && !self.popover, *r, label, &key, s);
             }
         }
         if animating {
@@ -2631,7 +2782,7 @@ fn crate_scale(cap: Option<&Capture>, sel: Option<Rect>) -> f32 {
     }
 }
 
-fn tooltip(b: Btn) -> (&'static str, &'static str) {
+fn tooltip_fixed(b: Btn) -> (&'static str, &'static str) {
     match b {
         Btn::Tool(t) => (
             t.label(),
@@ -2655,6 +2806,8 @@ fn tooltip(b: Btn) -> (&'static str, &'static str) {
         Btn::Copy => ("Save & copy", "Ctrl+C"),
         Btn::Close => ("Close", "Esc"),
         Btn::Mode(m) => (m.hint(), ""),
+        Btn::Snip => ("Snip a picture", ""),
+        Btn::Record => ("Record a GIF or video", ""),
         Btn::RecStart => ("Start recording", "Enter"),
         Btn::Fps => ("Frame rate", ""),
         Btn::Swatch(_) | Btn::Size(_) | Btn::FpsOpt(_) => ("", ""),
@@ -2777,6 +2930,10 @@ impl Overlay {
     pub fn dev_mode(&mut self, mode: Mode) {
         self.mode = mode;
         self.update_snap();
+    }
+
+    pub fn dev_current_mode(&self) -> Mode {
+        self.mode
     }
 
     pub fn dev_mode_bar(&self, g: &Gfx) -> Option<(Rect, Vec<(Btn, Rect)>)> {

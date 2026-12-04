@@ -59,6 +59,7 @@ Usage:
 
 In the overlay:
   Drag              Select an area (click = snap to window or screen)
+  Tab / Shift+Tab   Area, Window, Screen   Ctrl+R  Switch snip / record
   Ctrl+C / Enter    Save PNG and copy the file to the clipboard
   Ctrl+S            Save only          Esc     Close
   V P H A L R E T N B   Tools          1-8     Colors     [ ]  Size

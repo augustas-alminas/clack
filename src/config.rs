@@ -20,6 +20,11 @@ pub struct Config {
     /// Global hotkey that starts recording the picked area (while recording: stop and keep).
     /// Empty = off.
     pub record_start_hotkey: String,
+    /// Key inside the overlay that cycles Area → Window → Screen (with Shift: backwards).
+    /// Empty = off.
+    pub mode_key: String,
+    /// Key inside the overlay that switches between snipping and recording. Empty = off.
+    pub snip_record_key: String,
     /// Folder screenshots are written to. Empty = Pictures\Clack.
     pub save_folder: String,
     /// Folder recordings (GIF, MP4) are written to. Empty = Videos\Clack.
@@ -45,6 +50,8 @@ impl Default for Config {
             screen_hotkey: String::new(),
             record_hotkey: String::new(),
             record_start_hotkey: String::new(),
+            mode_key: "Tab".into(),
+            snip_record_key: "Ctrl+R".into(),
             save_folder: String::new(),
             recordings_folder: String::new(),
             file_name: "Snip {date} {time}".into(),
@@ -75,6 +82,11 @@ screen_hotkey = ""
 # Leave empty to turn off.
 record_hotkey = ""
 record_start_hotkey = ""
+
+# Keys inside the overlay. The first cycles Area, Window and Screen (add Shift to go back);
+# the second switches between snipping and recording. Leave empty to turn off.
+mode_key = "Tab"
+snip_record_key = "Ctrl+R"
 
 # Where screenshots are saved. Leave empty for "Pictures\Clack".
 save_folder = ""
