@@ -200,6 +200,20 @@ pub fn card(g: &Gfx, t: &Theme, r: Rect, s: f32) {
     g.stroke_rrect(r.inflate(-0.5), rad, 1.0, t.card_stroke);
 }
 
+/// A card that is itself a button (opens a page): card look with hover / pressed fills.
+pub fn link_card(g: &Gfx, t: &Theme, r: Rect, st: State, s: f32) {
+    let rad = RADIUS * s;
+    let fill = if st.pressed {
+        t.control_pressed
+    } else if st.hover {
+        t.control_hover
+    } else {
+        t.card
+    };
+    g.fill_rrect(r, rad, fill);
+    g.stroke_rrect(r.inflate(-0.5), rad, 1.0, t.card_stroke);
+}
+
 /// Control fill plus the 1px elevation border (darker bottom edge).
 pub fn control_frame(g: &Gfx, t: &Theme, r: Rect, st: State, s: f32) {
     let rad = RADIUS * s;

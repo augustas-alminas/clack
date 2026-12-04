@@ -26,13 +26,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Matrix3x2;
 
+use crate::annot::TOOLS;
 use crate::gfx::{layout_size, Gfx, Surface, W_REGULAR, W_SEMIBOLD};
 use crate::hotkey::Hotkey;
 use crate::icons::Icon;
 use crate::updater::UpdateState;
 use crate::util::{ease_out_cubic, hiword, loword, utf16, Color, Pt, Rect};
 use fluent::{State, Theme};
-pub use model::{Edit, Field, Folder, Model, Slot, SLOTS};
+pub use model::{Edit, Field, Folder, Model, Slot, ALL_SLOTS, SLOTS};
 use textbox::TextBox;
 
 pub use recorder::WM_REC;
@@ -40,7 +41,10 @@ pub use recorder::WM_REC;
 const TIMER_CARET: usize = 1;
 const TIMER_COMMIT: usize = 2;
 const TIMER_REC: usize = 3;
+const TIMER_RESET: usize = 4;
 const REC_TIMEOUT_MS: u32 = 15_000;
+/// How long "Reset all" waits for the confirming second click.
+const RESET_CONFIRM_MS: u32 = 4_000;
 
 /// Client size the window opens with (96-DPI pixels) and its minimum.
 const OPEN_W: f32 = 700.0;
@@ -56,6 +60,12 @@ const WINDOW_STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 enum Id {
     Hotkey(Slot),
     Clear(Slot),
+    /// Back to the slot's default.
+    Reset(Slot),
+    ResetAll,
+    /// A card that opens another page, and the breadcrumb back to the main one.
+    Open(View),
+    Back,
     OpenFolder(Folder),
     ChangeFolder(Folder),
     FileName,
@@ -67,6 +77,25 @@ enum Id {
     ConfigLink,
 }
 
+
+/// The page the window shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+enum View {
+    Main,
+    OverlayKeys,
+}
+
+impl View {
+    fn title(self) -> &'static str {
+        match self {
+            View::Main => "Settings",
+            View::OverlayKeys => "Overlay keys",
+        }
+    }
+}
+
+/// Page change animation (drill in / back), seconds.
+const NAV_ANIM: f32 = 0.2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Line {
@@ -82,6 +111,8 @@ enum Line {
 
 struct CardItem {
     r: Rect,
+    /// The whole card is this control (it opens a page).
+    link: Option<Id>,
     icon: Icon,
     title: String,
     title_at: Pt,
@@ -101,6 +132,9 @@ struct Ctl {
 struct Page {
     height: f32,
     title_at: Pt,
+    /// Sub-pages: breadcrumb chevron centre and where the page's own title goes (the
+    /// "Settings" part is the `Back` control).
+    crumb: Option<(Pt, Pt)>,
     sections: Vec<(String, Pt)>,
     cards: Vec<CardItem>,
     ctls: Vec<Ctl>,
@@ -194,6 +228,13 @@ pub struct SettingsWindow {
     caret_on: bool,
     recording: Option<Slot>,
     rec_mods: HOT_KEY_MODIFIERS,
+    /// "Reset all" was clicked once and waits for the confirming click.
+    reset_armed: bool,
+    view: View,
+    /// Main page scroll position while a sub-page is open.
+    main_scroll: f32,
+    /// Page change animation start and direction (1 = drilling in, -1 = back).
+    nav: Option<(Instant, f32)>,
     drag: Drag,
     texts: RefCell<Texts>,
     out: Vec<Edit>,
@@ -238,6 +279,10 @@ impl SettingsWindow {
             caret_on: true,
             recording: None,
             rec_mods: HOT_KEY_MODIFIERS(0),
+            reset_armed: false,
+            view: View::Main,
+            main_scroll: 0.0,
+            nav: None,
             drag: Drag::None,
             texts: RefCell::new(Texts::default()),
             out: Vec::new(),
@@ -280,6 +325,16 @@ impl SettingsWindow {
     pub fn hide(&mut self, g: &Gfx) {
         self.commit_text();
         self.stop_recording();
+        self.disarm_reset();
+        if self.view != View::Main {
+            // Open on the main page next time.
+            self.view = View::Main;
+            self.scroll = self.main_scroll;
+            self.scroll_target = self.main_scroll;
+            self.nav = None;
+            self.focus = None;
+            self.dirty = true;
+        }
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_CARET);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -461,17 +516,25 @@ impl SettingsWindow {
     // ------------------------------------------------------------------ layout
 
 
+    /// A shortcut row's text: its error, the recording hint, or `normal` (none if empty).
+    fn hk_desc(&self, slot: Slot, normal: &str) -> Vec<(String, Line)> {
+        if let Some(e) = self.errors.get(&slot) {
+            vec![(e.clone(), Line::Error)]
+        } else if self.recording == Some(slot) {
+            vec![("Press the keys you want · Esc cancels · Backspace turns it off".into(), Line::Accent)]
+        } else if normal.is_empty() {
+            Vec::new()
+        } else {
+            vec![(normal.into(), Line::Normal)]
+        }
+    }
+
     fn rows(&self) -> Vec<(&'static str, Vec<Row>)> {
+        if self.view == View::OverlayKeys {
+            return self.overlay_rows();
+        }
         let m = &self.model;
-        let hk_desc = |slot: Slot, normal: &str| -> Vec<(String, Line)> {
-            if let Some(e) = self.errors.get(&slot) {
-                vec![(e.clone(), Line::Error)]
-            } else if self.recording == Some(slot) {
-                vec![("Press the keys you want · Esc cancels · Backspace turns it off".into(), Line::Accent)]
-            } else {
-                vec![(normal.into(), Line::Normal)]
-            }
-        };
+        let hk_desc = |slot: Slot, normal: &str| self.hk_desc(slot, normal);
         let preview = model::file_name_preview(&self.text.text());
         let mut shortcuts = vec![Row::new(Icon::Crop, "Snip", hk_desc(Slot::Snip, "Freeze the screen, select an area, and annotate it"), Kind::Hotkey(Slot::Snip))];
         // Windows keeps Win+Shift+S for itself, but starts the default `ms-screenclip:` app on it.
@@ -503,6 +566,12 @@ impl SettingsWindow {
                 Kind::Hotkey(Slot::RecordStart),
             ),
         ]);
+        shortcuts.push(Row::new(
+            Icon::Keyboard,
+            "Overlay keys",
+            vec![("Keys for the tools, capture modes and snip / record inside the overlay".into(), Line::Normal)],
+            Kind::Link(View::OverlayKeys),
+        ));
         vec![
             ("Shortcuts", shortcuts),
             (
@@ -562,6 +631,37 @@ impl SettingsWindow {
         ]
     }
 
+    /// The "Overlay keys" page.
+    fn overlay_rows(&self) -> Vec<(&'static str, Vec<Row>)> {
+        let hk_desc = |slot: Slot, normal: &str| self.hk_desc(slot, normal);
+        let capture = vec![
+            Row::new(
+                Icon::Area,
+                "Switch capture mode",
+                hk_desc(Slot::ModeNext, "Cycle Area, Window and Screen; add Shift to go back"),
+                Kind::Hotkey(Slot::ModeNext),
+            ),
+            Row::new(
+                Icon::Camera,
+                "Switch snip / record",
+                hk_desc(Slot::SnipRecord, "Switch between snipping and recording, keeping the selected area"),
+                Kind::Hotkey(Slot::SnipRecord),
+            ),
+        ];
+        let tools = TOOLS.into_iter().map(|t| Row::new(t.icon(), t.label(), hk_desc(Slot::Tool(t), ""), Kind::Hotkey(Slot::Tool(t)))).collect();
+        let reset = vec![Row::new(
+            Icon::Undo,
+            "Reset all overlay keys",
+            vec![if self.reset_armed {
+                ("Click again to put every key on this page back to its default".into(), Line::Accent)
+            } else {
+                ("Put every key on this page back to its default".into(), Line::Normal)
+            }],
+            Kind::ResetAll,
+        )];
+        vec![("Capture", capture), ("Tools", tools), ("Defaults", reset)]
+    }
+
     fn update_lines(&self) -> Vec<(String, Line)> {
         match &self.model.update {
             UpdateState::Idle => vec![(format!("Installed version {}", env!("CARGO_PKG_VERSION")), Line::Normal)],
@@ -605,7 +705,14 @@ impl SettingsWindow {
         let x1 = (w - PAD * s).min(x0 + MAX_CONTENT_W * s).round().max(x0 + 100.0);
         let mut y = (14.0 * s).round();
         p.title_at = Pt::new(x0, y);
-        y += layout_size(&self.texts.borrow_mut().get(g, "Settings", 28.0 * s, W_SEMIBOLD, true, 0.0, Mode::Line)).1;
+        let (tw, th) = layout_size(&self.texts.borrow_mut().get(g, "Settings", 28.0 * s, W_SEMIBOLD, true, 0.0, Mode::Line));
+        if self.view != View::Main {
+            let back = Rect::xywh(x0, y, tw.ceil(), th);
+            p.ctls.push(Ctl { id: Id::Back, r: back, part: back });
+            let chevron = Pt::new((back.x1 + 18.0 * s).round(), back.cy() + 2.0 * s);
+            p.crumb = Some((chevron, Pt::new((chevron.x + 18.0 * s).round(), y)));
+        }
+        y += th;
         for (si, (name, rows)) in self.rows().into_iter().enumerate() {
             y += if si == 0 { 14.0 * s } else { 26.0 * s };
             p.sections.push((name.to_string(), Pt::new(x0 + s, y.round())));
@@ -617,12 +724,14 @@ impl SettingsWindow {
             y -= 4.0 * s;
         }
         y += 24.0 * s;
-        let link = "Open config.toml";
-        let lw = self.text_w(g, link, 14.0 * s, W_REGULAR);
-        let lr = Rect::xywh(x0, y.round(), lw, 20.0 * s);
-        p.ctls.push(Ctl { id: Id::ConfigLink, r: lr, part: lr });
-        p.version_r = Rect::new(x0, y.round(), x1, y.round() + 20.0 * s);
-        y += 20.0 * s + 24.0 * s;
+        if self.view == View::Main {
+            let link = "Open config.toml";
+            let lw = self.text_w(g, link, 14.0 * s, W_REGULAR);
+            let lr = Rect::xywh(x0, y.round(), lw, 20.0 * s);
+            p.ctls.push(Ctl { id: Id::ConfigLink, r: lr, part: lr });
+            p.version_r = Rect::new(x0, y.round(), x1, y.round() + 20.0 * s);
+            y += 20.0 * s + 24.0 * s;
+        }
         p.height = y.round();
         p
     }
@@ -634,17 +743,18 @@ impl SettingsWindow {
         let ch = 32.0 * s;
         // Control size first: the text gets the rest.
         let cw = match row.kind {
-            Kind::Hotkey(slot) => {
-                let bw = self.hotkey_box_w(g, slot);
-                let clear = if self.model.hotkey(slot).is_some() && self.recording != Some(slot) { 36.0 * s } else { 0.0 };
-                bw + clear
-            }
+            Kind::Hotkey(slot) => self.hotkey_box_w(g, slot) + self.hotkey_extras(slot).len() as f32 * 36.0 * s,
             Kind::Folder(_) => self.button_w(g, "Open") + 8.0 * s + self.button_w(g, "Change…"),
             Kind::FileName => 240.0 * s,
             Kind::Toggle(_) => self.text_w(g, "Off", 14.0 * s, W_REGULAR).max(self.text_w(g, "On", 14.0 * s, W_REGULAR)) + 12.0 * s + 40.0 * s,
             Kind::Slider(_) => 200.0 * s + 12.0 * s + 48.0 * s,
             Kind::UpdateAction => self.button_w(g, self.update_button().0),
             Kind::Screenclip => self.button_w(g, self.screenclip_button()),
+            Kind::ResetAll => self.button_w(g, "Reset all").max(self.button_w(g, "Confirm reset")),
+            Kind::Link(_) => {
+                let note = if self.model.any_overlay_custom() { self.text_w(g, "Customized", 14.0 * s, W_REGULAR) + 16.0 * s } else { 0.0 };
+                note + 16.0 * s
+            }
         };
         let cx1 = x1 - pad;
         let cx0 = cx1 - cw;
@@ -670,12 +780,18 @@ impl SettingsWindow {
             lines.push((text.clone(), *kind, content_h, m.height));
             content_h += m.height;
         }
-        let h = (68.0 * s).max(content_h + 2.0 * 13.0 * s).round();
+        let min_h = if row.lines.is_empty() { 52.0 } else { 68.0 };
+        let h = (min_h * s).max(content_h + 2.0 * 13.0 * s).round();
         let ty = y + ((h - content_h) * 0.5).round();
         let card_r = Rect::new(x0, y, x1, y + h);
         let lines = lines.into_iter().map(|(t, k, dy, _)| (t, k, Pt::new(tx, (ty + dy).round()), col)).collect();
+        let link = match row.kind {
+            Kind::Link(v) => Some(Id::Open(v)),
+            _ => None,
+        };
         p.cards.push(CardItem {
             r: card_r,
+            link,
             icon: row.icon,
             title: row.title.to_string(),
             title_at: Pt::new(tx, ty),
@@ -689,9 +805,11 @@ impl SettingsWindow {
             Kind::Hotkey(slot) => {
                 let bw = self.hotkey_box_w(g, slot);
                 let box_r = crect(cx1 - bw, bw);
-                if self.model.hotkey(slot).is_some() && self.recording != Some(slot) {
-                    let cr = crect(box_r.x0 - 36.0 * s, 32.0 * s);
-                    p.ctls.push(Ctl { id: Id::Clear(slot), r: cr, part: cr });
+                let extras = self.hotkey_extras(slot);
+                let n = extras.len() as f32;
+                for (i, id) in extras.into_iter().enumerate() {
+                    let r = crect(box_r.x0 - 36.0 * s * (n - i as f32), 32.0 * s);
+                    p.ctls.push(Ctl { id, r, part: r });
                 }
                 p.ctls.push(Ctl { id: Id::Hotkey(slot), r: box_r, part: box_r });
             }
@@ -725,8 +843,31 @@ impl SettingsWindow {
                 let r = crect(cx1 - cw, cw);
                 p.ctls.push(Ctl { id: Id::Screenclip, r, part: r });
             }
+            Kind::ResetAll => {
+                let r = crect(cx1 - cw, cw);
+                p.ctls.push(Ctl { id: Id::ResetAll, r, part: r });
+            }
+            Kind::Link(v) => {
+                p.ctls.push(Ctl { id: Id::Open(v), r: card_r, part: Rect::new(cx0, card_r.y0, cx1, card_r.y1) });
+            }
         }
         h
+    }
+
+    /// Small buttons left of a shortcut box, left to right: back to the default (when it
+    /// differs and isn't simply "off", which Clear does), and Clear.
+    fn hotkey_extras(&self, slot: Slot) -> Vec<Id> {
+        let mut v = Vec::new();
+        if self.recording == Some(slot) {
+            return v;
+        }
+        if slot.default_hotkey().is_some() && self.model.is_custom(slot) {
+            v.push(Id::Reset(slot));
+        }
+        if self.model.hotkey(slot).is_some() {
+            v.push(Id::Clear(slot));
+        }
+        v
     }
 
     fn screenclip_button(&self) -> &'static str {
@@ -786,6 +927,9 @@ impl SettingsWindow {
             self.scroll = self.scroll_target;
         }
         self.toggle_anim.retain(|(_, _, t)| t.elapsed().as_secs_f32() < TOGGLE_ANIM);
+        if self.nav.is_some_and(|(t, _)| t.elapsed().as_secs_f32() >= NAV_ANIM) {
+            self.nav = None;
+        }
         let Some(mut sf) = self.surface.take() else { return };
         if sf.begin(g).is_ok() {
             self.draw(g);
@@ -798,7 +942,7 @@ impl SettingsWindow {
     }
 
     fn animating(&self) -> bool {
-        (self.scroll_target - self.scroll).abs() > 0.5 || !self.toggle_anim.is_empty()
+        (self.scroll_target - self.scroll).abs() > 0.5 || !self.toggle_anim.is_empty() || self.nav.is_some()
     }
 
     fn state(&self, id: Id) -> State {
@@ -835,11 +979,26 @@ impl SettingsWindow {
         let t = &self.theme;
         let s = self.s();
         g.clear(if self.mica { Color::hexa(0, 0.0) } else { t.bg });
-        g.set_transform(Matrix3x2::translation(0.0, -self.scroll.round()));
+        // A new page slides in a little and fades in (Windows 11 drill-in).
+        let nav = self.nav.map(|(at, dir)| (ease_out_cubic(at.elapsed().as_secs_f32() / NAV_ANIM), dir));
+        let dx = nav.map_or(0.0, |(k, dir)| ((1.0 - k) * 28.0 * s * dir).round());
+        g.set_transform(Matrix3x2::translation(dx, -self.scroll.round()));
+        if let Some((k, _)) = nav {
+            g.push_opacity(k);
+        }
         let view = Rect::new(0.0, self.scroll, self.size.0 as f32, self.scroll + self.size.1 as f32);
 
-        let tl = self.texts.borrow_mut().get(g, "Settings", 28.0 * s, W_SEMIBOLD, true, 0.0, Mode::Line);
-        g.draw_layout(&tl, self.page.title_at, t.text);
+        match self.page.crumb {
+            None => {
+                let tl = self.texts.borrow_mut().get(g, "Settings", 28.0 * s, W_SEMIBOLD, true, 0.0, Mode::Line);
+                g.draw_layout(&tl, self.page.title_at, t.text);
+            }
+            Some((chevron, at)) => {
+                g.icon(Icon::ChevronRight, chevron, 20.0 * s, t.text2);
+                let tl = self.texts.borrow_mut().get(g, self.view.title(), 28.0 * s, W_SEMIBOLD, true, 0.0, Mode::Line);
+                g.draw_layout(&tl, at, t.text);
+            }
+        }
         for (name, at) in &self.page.sections {
             let l = self.layout(g, name, 14.0 * s, W_SEMIBOLD, 0.0, Mode::Line);
             g.draw_layout(&l, *at, t.text);
@@ -848,7 +1007,10 @@ impl SettingsWindow {
             if c.r.intersect(&view).is_none() {
                 continue;
             }
-            fluent::card(g, t, c.r, s);
+            match c.link {
+                Some(id) => fluent::link_card(g, t, c.r, self.state(id), s),
+                None => fluent::card(g, t, c.r, s),
+            }
             g.icon(c.icon, Pt::new(c.r.x0 + 16.0 * s + 10.0 * s, c.r.cy()), 20.0 * s, t.text);
             let l = self.layout(g, &c.title, 14.0 * s, W_REGULAR, c.title_w.max(1.0) + 1.0, Mode::Ellipsis);
             g.draw_layout(&l, c.title_at, t.text);
@@ -875,18 +1037,23 @@ impl SettingsWindow {
                 let (r, rad) = match c.id {
                     Id::Toggle(_) => (c.part, c.part.h() * 0.5),
                     Id::Dim | Id::Toast => (c.r, fluent::RADIUS * s),
-                    Id::ConfigLink => (c.r.inflate(2.0 * s), 2.0 * s),
+                    Id::ConfigLink | Id::Back => (c.r.inflate(2.0 * s), 2.0 * s),
                     _ => (c.r, fluent::RADIUS * s),
                 };
                 fluent::focus_ring(g, t, r, rad, s);
             }
         }
-        // Footer version.
-        let v = format!("Clack {}", env!("CARGO_PKG_VERSION"));
-        let vl = self.layout(g, &v, 12.0 * s, W_REGULAR, 0.0, Mode::Line);
-        let (vw, vh) = layout_size(&vl);
-        let vr = self.page.version_r;
-        g.draw_layout(&vl, Pt::new(vr.x1 - vw, (vr.cy() - vh * 0.5).round()), t.text3);
+        if self.view == View::Main {
+            // Footer version.
+            let v = format!("Clack {}", env!("CARGO_PKG_VERSION"));
+            let vl = self.layout(g, &v, 12.0 * s, W_REGULAR, 0.0, Mode::Line);
+            let (vw, vh) = layout_size(&vl);
+            let vr = self.page.version_r;
+            g.draw_layout(&vl, Pt::new(vr.x1 - vw, (vr.cy() - vh * 0.5).round()), t.text3);
+        }
+        if nav.is_some() {
+            g.pop_layer();
+        }
 
         g.set_transform(Matrix3x2::identity());
         self.draw_scrollbar(g);
@@ -919,35 +1086,26 @@ impl SettingsWindow {
             }
             Id::UpdateAction => {
                 let (label, enabled, accent) = self.update_button();
-                if accent && enabled {
-                    let fill = if st.pressed {
-                        t.accent_pressed
-                    } else if st.hover {
-                        t.accent_hover
-                    } else {
-                        t.accent
-                    };
-                    g.fill_rrect(c.r, fluent::RADIUS * s, fill);
-                    let l = self.layout(g, label, 14.0 * s, W_SEMIBOLD, 0.0, Mode::Line);
+                self.draw_action_button(g, c.r, label, st, enabled, accent);
+            }
+            Id::Reset(_) => fluent::subtle_icon_button(g, t, c.r, Icon::Undo, st, s),
+            Id::ResetAll => {
+                let label = if self.reset_armed { "Confirm reset" } else { "Reset all" };
+                self.draw_action_button(g, c.r, label, st, self.model.any_overlay_custom(), self.reset_armed);
+            }
+            Id::Open(_) => {
+                // The card itself is drawn with the other cards; here: note and chevron.
+                g.icon(Icon::ChevronRight, Pt::new(c.part.x1 - 8.0 * s, c.r.cy()), 16.0 * s, t.text2);
+                if self.model.any_overlay_custom() {
+                    let l = self.layout(g, "Customized", 14.0 * s, W_REGULAR, 0.0, Mode::Line);
                     let (lw, lh) = layout_size(&l);
-                    g.draw_layout(
-                        &l,
-                        Pt::new((c.r.cx() - lw * 0.5).round(), (c.r.cy() - lh * 0.5).round()),
-                        t.on_accent,
-                    );
-                } else if enabled {
-                    fluent::button(g, t, c.r, label, st, s);
-                } else {
-                    g.fill_rrect(c.r, fluent::RADIUS * s, t.control.alpha(0.55));
-                    g.stroke_rrect(c.r.inflate(-0.5), fluent::RADIUS * s, 1.0, t.stroke_top);
-                    let l = self.layout(g, label, 14.0 * s, W_REGULAR, 0.0, Mode::Line);
-                    let (lw, lh) = layout_size(&l);
-                    g.draw_layout(
-                        &l,
-                        Pt::new((c.r.cx() - lw * 0.5).round(), (c.r.cy() - lh * 0.5).round()),
-                        t.disabled,
-                    );
+                    g.draw_layout(&l, Pt::new((c.part.x1 - 16.0 * s - 16.0 * s - lw).round(), (c.r.cy() - lh * 0.5).round()), t.text2);
                 }
+            }
+            Id::Back => {
+                let l = self.texts.borrow_mut().get(g, "Settings", 28.0 * s, W_SEMIBOLD, true, 0.0, Mode::Line);
+                let color = if st.pressed { t.text3 } else if st.hover { t.text } else { t.text2 };
+                g.draw_layout(&l, Pt::new(c.r.x0, c.r.y0), color);
             }
             Id::Screenclip => fluent::button(g, t, c.r, self.screenclip_button(), st, s),
             Id::ConfigLink => {
@@ -961,6 +1119,33 @@ impl SettingsWindow {
                     g.line(Pt::new(c.r.x0, y), Pt::new(c.r.x1, y), 1.0, color);
                 }
             }
+        }
+    }
+
+    /// A push button that can be the accent (primary) one or disabled.
+    fn draw_action_button(&self, g: &Gfx, r: Rect, label: &str, st: State, enabled: bool, accent: bool) {
+        let t = &self.theme;
+        let s = self.s();
+        if accent && enabled {
+            let fill = if st.pressed {
+                t.accent_pressed
+            } else if st.hover {
+                t.accent_hover
+            } else {
+                t.accent
+            };
+            g.fill_rrect(r, fluent::RADIUS * s, fill);
+            let l = self.layout(g, label, 14.0 * s, W_SEMIBOLD, 0.0, Mode::Line);
+            let (lw, lh) = layout_size(&l);
+            g.draw_layout(&l, Pt::new((r.cx() - lw * 0.5).round(), (r.cy() - lh * 0.5).round()), t.on_accent);
+        } else if enabled {
+            fluent::button(g, t, r, label, st, s);
+        } else {
+            g.fill_rrect(r, fluent::RADIUS * s, t.control.alpha(0.55));
+            g.stroke_rrect(r.inflate(-0.5), fluent::RADIUS * s, 1.0, t.stroke_top);
+            let l = self.layout(g, label, 14.0 * s, W_REGULAR, 0.0, Mode::Line);
+            let (lw, lh) = layout_size(&l);
+            g.draw_layout(&l, Pt::new((r.cx() - lw * 0.5).round(), (r.cy() - lh * 0.5).round()), t.disabled);
         }
     }
 
@@ -1190,11 +1375,30 @@ impl SettingsWindow {
     }
 
     fn activate(&mut self, id: Id, by_key: Option<u32>) {
+        if id != Id::ResetAll {
+            self.disarm_reset();
+        }
         match id {
             Id::Hotkey(slot) => self.start_recording(slot, by_key),
             Id::Clear(slot) => {
                 self.errors.remove(&slot);
                 self.out.push(Edit::Hotkey(slot, None));
+            }
+            Id::Reset(slot) => {
+                self.errors.remove(&slot);
+                self.out.push(Edit::Hotkey(slot, slot.default_hotkey()));
+            }
+            Id::ResetAll => {
+                if self.reset_armed {
+                    self.disarm_reset();
+                    self.out.push(Edit::ResetOverlayKeys);
+                } else if self.model.any_overlay_custom() {
+                    self.reset_armed = true;
+                    unsafe {
+                        SetTimer(Some(self.hwnd), TIMER_RESET, RESET_CONFIRM_MS, None);
+                    }
+                    self.relayout();
+                }
             }
             Id::OpenFolder(f) => self.out.push(Edit::OpenFolder(f)),
             Id::ChangeFolder(f) => self.out.push(Edit::PickFolder(f)),
@@ -1221,9 +1425,61 @@ impl SettingsWindow {
             },
             Id::Screenclip => self.out.push(Edit::SetUpScreenclip),
             Id::ConfigLink => self.out.push(Edit::OpenConfigFile),
+            Id::Open(v) => self.navigate(v, by_key.is_some()),
+            Id::Back => self.navigate(View::Main, by_key.is_some()),
             Id::FileName | Id::Dim | Id::Toast => {}
         }
         self.invalidate();
+    }
+
+    /// Shows another page. `by_key`: keep keyboard focus visible on the new page (on the
+    /// card that leads back down, or the breadcrumb).
+    fn navigate(&mut self, to: View, by_key: bool) {
+        if self.view == to {
+            return;
+        }
+        let from = self.view;
+        self.stop_recording();
+        self.disarm_reset();
+        self.drag = Drag::None;
+        self.pressed = None;
+        self.hover = None;
+        if from == View::Main {
+            self.main_scroll = self.scroll_target;
+        }
+        let y = if to == View::Main { self.main_scroll } else { 0.0 };
+        self.scroll = y;
+        self.scroll_target = y;
+        self.view = to;
+        self.nav = Some((now(), if to == View::Main { -1.0 } else { 1.0 }));
+        let focus = match (by_key, to) {
+            (false, _) => None,
+            (true, View::Main) => Some(Id::Open(from)),
+            (true, _) => Some(Id::Back),
+        };
+        self.focus_visible = by_key;
+        self.set_focus(focus);
+        self.relayout();
+    }
+
+    /// Back to the main page, if a sub-page is open.
+    fn go_back(&mut self, by_key: bool) -> bool {
+        if self.view == View::Main {
+            return false;
+        }
+        self.navigate(View::Main, by_key);
+        true
+    }
+
+    /// Drops a pending "Reset all" confirmation.
+    fn disarm_reset(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_RESET);
+        }
+        if self.reset_armed {
+            self.reset_armed = false;
+            self.relayout();
+        }
     }
 
     fn set_slider(&mut self, id: Id, frac: f32, commit: bool) {
@@ -1451,7 +1707,7 @@ impl SettingsWindow {
                     if clear_key {
                         self.end_recording();
                         self.out.push(Edit::Hotkey(slot, None));
-                    } else if let Err(e) = hk.check_recorded() {
+                    } else if let Err(e) = slot.check(&hk) {
                         // Keep listening; show why this one doesn't work.
                         self.errors.insert(slot, e);
                         recorder::rearm();
@@ -1532,6 +1788,7 @@ impl SettingsWindow {
                 if loword(wp.0 as isize) as u32 == WA_INACTIVE {
                     // Never keep the keyboard hook when the user moves elsewhere.
                     self.stop_recording();
+                    self.disarm_reset();
                     if let Drag::Text | Drag::Slider(_) = self.drag {
                         self.drag = Drag::None;
                     }
@@ -1581,6 +1838,7 @@ impl SettingsWindow {
                     }
                     TIMER_COMMIT => self.commit_text(),
                     TIMER_REC => self.stop_recording(),
+                    TIMER_RESET => self.disarm_reset(),
                     _ => {}
                 }
                 Some(LRESULT(0))
@@ -1727,6 +1985,12 @@ impl SettingsWindow {
                 }
                 None
             }
+            // Alt+Left and the mouse's back button: back to the main page.
+            WM_SYSKEYDOWN if wp.0 as u16 == VK_LEFT.0 && self.go_back(true) => Some(LRESULT(0)),
+            WM_XBUTTONUP if hiword(wp.0 as isize) as u16 == XBUTTON1 => {
+                self.go_back(false);
+                Some(LRESULT(1))
+            }
             WM_KEYDOWN => {
                 let vk = VIRTUAL_KEY(wp.0 as u16);
                 if self.on_key(g, vk) {
@@ -1777,6 +2041,9 @@ impl SettingsWindow {
         }
         if vk == VK_ESCAPE {
             self.hide(g);
+            return true;
+        }
+        if vk == VK_BACK && self.go_back(true) {
             return true;
         }
         if self.focus == Some(Id::FileName) && self.text_key(g, vk) {
@@ -1866,6 +2133,9 @@ enum Kind {
     Slider(Id),
     UpdateAction,
     Screenclip,
+    ResetAll,
+    /// The whole card opens a page.
+    Link(View),
 }
 
 struct Row {
@@ -1908,6 +2178,9 @@ impl SettingsWindow {
     pub fn dev_render(&mut self, g: &Gfx, w: u32, h: u32, dpi: u32, dark: bool) -> Result<Vec<u8>> {
         self.dev_setup(g, w, h, dpi, dark);
         self.toggle_anim.clear();
+        self.nav = None;
+        self.scroll = self.scroll.clamp(0.0, self.max_scroll());
+        self.scroll_target = self.scroll;
         g.render_offscreen(w, h, || self.draw(g))
     }
 
@@ -1948,6 +2221,12 @@ impl SettingsWindow {
             "record" => Id::Hotkey(Slot::Record),
             "record-start" => Id::Hotkey(Slot::RecordStart),
             "clear" => Id::Clear(Slot::Screen),
+            "mode-key" => Id::Hotkey(Slot::ModeNext),
+            "snip-record-key" => Id::Hotkey(Slot::SnipRecord),
+            "reset-mode-key" => Id::Reset(Slot::ModeNext),
+            "reset-all" => Id::ResetAll,
+            "overlay-keys" => Id::Open(View::OverlayKeys),
+            "back" => Id::Back,
             "open" => Id::OpenFolder(Folder::Screenshots),
             "change" => Id::ChangeFolder(Folder::Screenshots),
             "rec-open" => Id::OpenFolder(Folder::Recordings),

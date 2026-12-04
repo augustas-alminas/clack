@@ -47,9 +47,12 @@ pub enum Icon {
     SkipBack,
     SkipFwd,
     Download,
+    Camera,
+    ChevronRight,
+    Keyboard,
 }
 
-const ALL: [Icon; 36] = [
+const ALL: [Icon; 39] = [
     Icon::Crop,
     Icon::Pen,
     Icon::Highlighter,
@@ -86,6 +89,9 @@ const ALL: [Icon; 36] = [
     Icon::SkipBack,
     Icon::SkipFwd,
     Icon::Download,
+    Icon::Camera,
+    Icon::ChevronRight,
+    Icon::Keyboard,
 ];
 
 /// (path data, filled?)
@@ -159,6 +165,10 @@ fn def(icon: Icon) -> &'static [(&'static str, bool)] {
             ("M4.5 6h9A1.5 1.5 0 0 1 15 7.5v9a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 3 16.5v-9A1.5 1.5 0 0 1 4.5 6z", false),
             ("M15 10.5l5.2-3.1a.5.5 0 0 1 .8.4v8.4a.5.5 0 0 1-.8.4L15 13.5", false),
         ],
+        Icon::Camera => &[
+            ("M4.5 7.5h2.7l1.6-2.2h6.4l1.6 2.2h2.7A1.5 1.5 0 0 1 21 9v8.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5V9a1.5 1.5 0 0 1 1.5-1.5z", false),
+            ("M15.5 13a3.5 3.5 0 1 1-7 0a3.5 3.5 0 1 1 7 0z", false),
+        ],
         Icon::Stop => &[("M8.5 6.5h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-7a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z", true)],
         Icon::Pause => &[("M7.5 6h1.5v12H7.5z", true), ("M15 6h1.5v12H15z", true)],
         Icon::Play => &[("M8.5 6.2v11.6a.8.8 0 0 0 1.2.7l9.2-5.8a.8.8 0 0 0 0-1.4L9.7 5.5a.8.8 0 0 0-1.2.7z", true)],
@@ -170,6 +180,12 @@ fn def(icon: Icon) -> &'static [(&'static str, bool)] {
             ("M13.8 10.5v6", false),
         ],
         Icon::Chevron => &[("M7.5 10l4.5 4.5 4.5-4.5", false)],
+        Icon::ChevronRight => &[("M10 7.5l4.5 4.5-4.5 4.5", false)],
+        Icon::Keyboard => &[
+            ("M4.5 6.5h15A1.5 1.5 0 0 1 21 8v8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 16V8a1.5 1.5 0 0 1 1.5-1.5z", false),
+            ("M7 10h.01M10.33 10h.01M13.67 10h.01M17 10h.01M7 12.75h.01M17 12.75h.01", false),
+            ("M10 14h4", false),
+        ],
         Icon::SkipBack => &[("M6.5 6v12", false), ("M18 6.8v10.4a.7.7 0 0 1-1.1.6l-7.6-5.2a.7.7 0 0 1 0-1.2l7.6-5.2a.7.7 0 0 1 1.1.6z", true)],
         Icon::SkipFwd => &[("M17.5 6v12", false), ("M6 6.8v10.4a.7.7 0 0 0 1.1.6l7.6-5.2a.7.7 0 0 0 0-1.2L7.1 6.2A.7.7 0 0 0 6 6.8z", true)],
         Icon::WinLogo => &[

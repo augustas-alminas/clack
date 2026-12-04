@@ -17,9 +17,10 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS, INFINITE};
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, VK_SNAPSHOT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_SHIFT, VK_SNAPSHOT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::annot::TOOLS;
 use crate::capture::{self, Capture, Duplicator};
 use crate::clipboard::Payload;
 use crate::config::{self, Config, UiState};
@@ -27,11 +28,11 @@ use crate::editor::{self, Editor, EditorAction};
 use crate::export::{self, Outcome, WM_EXPORT_DONE, WM_EXPORT_PROGRESS};
 use crate::gfx::Gfx;
 use crate::hotkey::{self, Hotkey};
-use crate::overlay::{Action, Overlay};
+use crate::overlay::{self, Action, Overlay};
 use crate::recbar::{self, RecAction, RecUi};
 use crate::recfile::{Codec, Recording};
 use crate::record::{Recorder, Spec};
-use crate::settings::{self, Edit, Field, Folder, Model, SettingsWindow, Slot};
+use crate::settings::{self, Edit, Field, Folder, Model, SettingsWindow, Slot, ALL_SLOTS};
 use crate::toast::{Kind, Toast};
 use crate::tray::{self, Tray, WM_TRAY};
 use crate::updater::{self, Available, News as UpdateNews, UpdateState, WM_UPDATE_NEWS};
@@ -89,15 +90,10 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 
 fn slot_index(slot: Slot) -> usize {
-    match slot {
-        Slot::Snip => 0,
-        Slot::Screen => 1,
-        Slot::Record => 2,
-        Slot::RecordStart => 3,
-    }
+    slot.index()
 }
 
-/// RegisterHotKey id of a slot.
+/// RegisterHotKey id of a (global) slot.
 fn slot_id(slot: Slot) -> i32 {
     slot_index(slot) as i32 + 1
 }
@@ -149,9 +145,10 @@ pub struct App {
     toast: Option<Toast>,
     settings: Option<SettingsWindow>,
     cfg: Config,
-    /// Registered hotkeys and the last registration error, per slot.
-    hotkeys: [Option<Hotkey>; 4],
-    hotkey_errors: [Option<String>; 4],
+    /// Shortcuts in effect (registered, for the global ones) and the last error, per slot
+    /// (`slot_index`).
+    hotkeys: [Option<Hotkey>; ALL_SLOTS.len()],
+    hotkey_errors: [Option<String>; ALL_SLOTS.len()],
     job_seq: u64,
     pending_clip: Option<PendingClip>,
     tray: Tray,
@@ -281,8 +278,8 @@ pub fn run(start: Start) -> i32 {
             toast,
             settings: None,
             cfg,
-            hotkeys: [None, None, None, None],
-            hotkey_errors: [None, None, None, None],
+            hotkeys: [None; ALL_SLOTS.len()],
+            hotkey_errors: Default::default(),
             job_seq: 0,
             pending_clip: None,
             tray: Tray::new(main),
@@ -299,7 +296,7 @@ pub fn run(start: Start) -> i32 {
         };
         app.dup.warm(&app.gfx);
         app.tray.add("Clack");
-        let hk_err = SLOTS.iter().filter_map(|s| app.register_slot(*s)).next();
+        let hk_err = ALL_SLOTS.iter().filter_map(|s| app.register_slot(*s)).next();
         tray::refresh_autostart_path();
         tray::refresh_screenclip_path();
         if app.cfg.check_updates
@@ -387,29 +384,28 @@ fn message_loop() -> i32 {
 }
 
 impl App {
-    fn cfg_hotkey(&self, slot: Slot) -> &str {
-        match slot {
-            Slot::Snip => &self.cfg.hotkey,
-            Slot::Screen => &self.cfg.screen_hotkey,
-            Slot::Record => &self.cfg.record_hotkey,
-            Slot::RecordStart => &self.cfg.record_start_hotkey,
-        }
-    }
-
-    /// (Re-)registers a slot from the config. Returns an error message if that failed.
+    /// (Re-)applies a slot from the config: registers a global shortcut, checks an overlay
+    /// key. Returns an error message if that failed.
     fn register_slot(&mut self, slot: Slot) -> Option<String> {
         let i = slot_index(slot);
-        unsafe {
-            if self.hotkeys[i].take().is_some() {
+        if self.hotkeys[i].take().is_some() && slot.is_global() {
+            unsafe {
                 let _ = UnregisterHotKey(Some(self.main), slot_id(slot));
             }
         }
-        let text = self.cfg_hotkey(slot).trim().to_string();
+        let text = slot.config_value(&self.cfg).trim().to_string();
         let err = if text.is_empty() {
             None
         } else {
             match hotkey::parse(&text) {
                 Err(e) => Some(format!("{}: {e}.", slot.label())),
+                Ok(hk) if !slot.is_global() => match hk.check_overlay() {
+                    Ok(()) => {
+                        self.hotkeys[i] = Some(hk);
+                        None
+                    }
+                    Err(e) => Some(format!("{}: {e}", slot.label())),
+                },
                 Ok(hk) => unsafe {
                     if RegisterHotKey(Some(self.main), slot_id(slot), hk.mods, hk.vk).is_ok() {
                         self.hotkeys[i] = Some(hk);
@@ -424,19 +420,42 @@ impl App {
         err
     }
 
+    /// Why `h` can't be `slot`'s shortcut because another slot uses it, if it can't. Shift +
+    /// the mode key goes back through the modes, so that counts as taken too.
+    fn hotkey_conflict(&self, slot: Slot, h: Hotkey) -> Option<String> {
+        let back = |k: Hotkey| (!k.has(MOD_SHIFT)).then(|| k.with_shift_toggled());
+        for other in ALL_SLOTS.into_iter().filter(|o| *o != slot) {
+            let Some(o) = self.hotkeys[slot_index(other)] else { continue };
+            if o == h {
+                return Some(format!("{} is already the {} shortcut.", h.text(), other.label()));
+            }
+            if other == Slot::ModeNext && back(o) == Some(h) {
+                return Some(format!("{} already goes back through the capture modes.", h.text()));
+            }
+            if slot == Slot::ModeNext && back(h) == Some(o) {
+                return Some(format!(
+                    "Shift+{0} would go back through the capture modes, but {1} is the {2} shortcut.",
+                    h.text(),
+                    o.text(),
+                    other.label()
+                ));
+            }
+        }
+        None
+    }
+
     /// Changes a slot's shortcut from the settings window. The old one stays if the new one
-    /// can't be registered.
+    /// can't be used.
     fn set_hotkey(&mut self, slot: Slot, hk: Option<Hotkey>) -> Result<(), String> {
         let i = slot_index(slot);
         if let Some(h) = hk {
-            for other in SLOTS.into_iter().filter(|o| *o != slot) {
-                if self.hotkeys[slot_index(other)] == Some(h) {
-                    return Err(format!("{} is already the {} shortcut.", h.text(), other.label()));
-                }
+            slot.check(&h)?;
+            if let Some(e) = self.hotkey_conflict(slot, h) {
+                return Err(e);
             }
         }
         let old = self.hotkeys[i];
-        if hk != old || self.hotkey_errors[i].is_some() {
+        if slot.is_global() && (hk != old || self.hotkey_errors[i].is_some()) {
             unsafe {
                 if old.is_some() {
                     let _ = UnregisterHotKey(Some(self.main), slot_id(slot));
@@ -450,30 +469,54 @@ impl App {
                     }
                 }
             }
-            self.hotkeys[i] = hk;
-            self.hotkey_errors[i] = None;
         }
+        self.hotkeys[i] = hk;
+        self.hotkey_errors[i] = None;
         let text = hk.map(|h| h.text()).unwrap_or_default();
-        let key = match slot {
-            Slot::Snip => {
-                self.cfg.hotkey = text.clone();
-                "hotkey"
-            }
-            Slot::Screen => {
-                self.cfg.screen_hotkey = text.clone();
-                "screen_hotkey"
-            }
-            Slot::Record => {
-                self.cfg.record_hotkey = text.clone();
-                "record_hotkey"
-            }
-            Slot::RecordStart => {
-                self.cfg.record_start_hotkey = text.clone();
-                "record_start_hotkey"
-            }
-        };
-        save_value(key, &config::toml_string(&text));
+        *slot.config_value_mut(&mut self.cfg) = text.clone();
+        save_value(slot.config_key(), &config::toml_string(&text));
+        self.sync_overlay_keys();
         Ok(())
+    }
+
+    /// Puts every overlay key back to its default. A default that can't be used leaves the
+    /// old key in place and reports why.
+    fn reset_overlay_keys(&mut self) -> Vec<(Slot, Result<(), String>)> {
+        let change: Vec<Slot> = ALL_SLOTS
+            .into_iter()
+            .filter(|s| !s.is_global())
+            .filter(|s| s.hotkey_in(&self.cfg) != s.default_hotkey() || self.hotkey_errors[slot_index(*s)].is_some())
+            .collect();
+        let old: Vec<Option<Hotkey>> = change.iter().map(|s| self.hotkeys[slot_index(*s)]).collect();
+        // Clear first, so defaults that swap keys between slots don't clash with each other.
+        for s in &change {
+            let _ = self.set_hotkey(*s, None);
+        }
+        let mut out = Vec::new();
+        for (s, old) in change.into_iter().zip(old) {
+            let r = self.set_hotkey(s, s.default_hotkey());
+            if r.is_err() && old.is_some() {
+                let _ = self.set_hotkey(s, old);
+            }
+            out.push((s, r));
+        }
+        out
+    }
+
+    /// The overlay's keys as currently in effect.
+    fn overlay_keys(&self) -> overlay::Keys {
+        overlay::Keys {
+            mode_next: self.hotkeys[slot_index(Slot::ModeNext)],
+            snip_record: self.hotkeys[slot_index(Slot::SnipRecord)],
+            tools: TOOLS.map(|t| self.hotkeys[slot_index(Slot::Tool(t))]),
+        }
+    }
+
+    fn sync_overlay_keys(&mut self) {
+        let keys = self.overlay_keys();
+        if let Some(o) = &mut self.overlay {
+            o.set_keys(keys);
+        }
     }
 
     fn reload_config(&mut self) {
@@ -482,20 +525,17 @@ impl App {
             self.tray.balloon("Clack settings problem", &e, true);
             return;
         }
-        let changed: Vec<Slot> = SLOTS.into_iter().filter(|s| match s {
-            Slot::Snip => cfg.hotkey != self.cfg.hotkey,
-            Slot::Screen => cfg.screen_hotkey != self.cfg.screen_hotkey,
-            Slot::Record => cfg.record_hotkey != self.cfg.record_hotkey,
-            Slot::RecordStart => cfg.record_start_hotkey != self.cfg.record_start_hotkey,
-        }).collect();
+        let changed: Vec<Slot> = ALL_SLOTS.into_iter().filter(|s| s.config_value(&cfg) != s.config_value(&self.cfg)).collect();
         self.cfg = cfg;
         for slot in changed {
+            let text = slot.config_value(&self.cfg).trim().to_string();
             if let Some(e) = self.register_slot(slot) {
                 self.tray.balloon("Clack shortcut", &e, true);
-            } else if !self.cfg_hotkey(slot).trim().is_empty() {
-                self.tray.balloon("Clack", &format!("{} is now {}.", slot.label(), self.cfg_hotkey(slot)), false);
+            } else if !text.is_empty() && slot.is_global() {
+                self.tray.balloon("Clack", &format!("{} is now {text}.", slot.label()), false);
             }
         }
+        self.sync_overlay_keys();
         self.sync_settings();
     }
 
@@ -553,14 +593,19 @@ impl App {
         }
         if let Some(o) = &mut self.overlay {
             if o.visible {
-                o.hide(&self.gfx); // hotkey again = cancel
-                self.disarm();
+                if o.is_record() {
+                    self.switch_overlay(false); // the record picker is open: snip instead
+                } else {
+                    o.hide(&self.gfx); // hotkey again = cancel
+                    self.disarm();
+                }
                 return;
             }
         }
         if (self.gfx.is_lost() || self.overlay.is_none()) && !self.recover_gfx() {
             return;
         }
+        self.sync_overlay_keys();
         self.hide_toast_for_capture();
         let cap = match Capture::grab(&self.gfx, &mut self.dup, true) {
             Ok(c) => c,
@@ -606,14 +651,19 @@ impl App {
         }
         if let Some(o) = &mut self.overlay {
             if o.visible {
-                o.hide(&self.gfx); // picker (or a snip) open: the key closes it
-                self.disarm();
+                if o.is_record() {
+                    o.hide(&self.gfx); // picker open: the key closes it
+                    self.disarm();
+                } else {
+                    self.switch_overlay(true); // a snip is open: record instead
+                }
                 return;
             }
         }
         if (self.gfx.is_lost() || self.overlay.is_none()) && !self.recover_gfx() {
             return;
         }
+        self.sync_overlay_keys();
         self.hide_toast_for_capture();
         let cap = match Capture::layout(&self.gfx) {
             Ok(c) => c,
@@ -629,6 +679,44 @@ impl App {
             return;
         }
         self.sync_arm();
+    }
+
+    /// Switches the open overlay to recording (`record`) or to snipping, keeping the selected
+    /// area: from its toggle, its key, or the other kind's global shortcut.
+    fn switch_overlay(&mut self, record: bool) {
+        if self.recording.is_some() {
+            return;
+        }
+        let Some(o) = &self.overlay else { return };
+        if !o.visible || o.is_record() == record {
+            return;
+        }
+        let cap = if record {
+            Capture::layout(&self.gfx)
+        } else {
+            // Free the armed recorder's duplication first. The picker is excluded from
+            // capture, so the screenshot shows the desktop under it.
+            self.disarm();
+            self.hide_toast_for_capture();
+            Capture::grab(&self.gfx, &mut self.dup, true)
+        };
+        let cap = match cap {
+            Ok(c) => c,
+            Err(e) => {
+                self.tray.balloon("Clack", &format!("Screen capture failed: {e}"), true);
+                return;
+            }
+        };
+        let Some(o) = &mut self.overlay else { return };
+        if let Err(e) = o.switch_kind(&self.gfx, cap, record) {
+            o.hide(&self.gfx);
+            self.disarm();
+            report_error(&format!("Couldn't switch the overlay: {e}"));
+            return;
+        }
+        if record {
+            self.sync_arm();
+        }
     }
 
     /// A recording asked for from outside (an `ms-screenclip:` link): shows the area picker when
@@ -918,6 +1006,7 @@ impl App {
                 self.disarm();
             }
             Action::Record { region, monitor, work, scale, fps } => self.begin_recording(region, monitor, work, scale, fps),
+            Action::Switch { record } => self.switch_overlay(record),
             Action::Export { bgra, w, h, copy, anchor, scale } => {
                 self.job_seq += 1;
                 let id = self.job_seq;
@@ -1040,7 +1129,7 @@ impl App {
         }
         let errors = self.hotkey_errors.clone();
         if let Some(s) = &mut self.settings {
-            for slot in SLOTS {
+            for slot in ALL_SLOTS {
                 s.hotkey_result(slot, errors[slot_index(slot)].clone().map_or(Ok(()), Err));
             }
             s.show(&self.gfx, model);
@@ -1061,6 +1150,14 @@ impl App {
                 let r = self.set_hotkey(slot, hk);
                 if let Some(s) = &mut self.settings {
                     s.hotkey_result(slot, r);
+                }
+            }
+            Edit::ResetOverlayKeys => {
+                let results = self.reset_overlay_keys();
+                if let Some(s) = &mut self.settings {
+                    for (slot, r) in results {
+                        s.hotkey_result(slot, r);
+                    }
                 }
             }
             Edit::Toggle(f, v) => {

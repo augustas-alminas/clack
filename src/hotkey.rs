@@ -14,8 +14,31 @@ impl Hotkey {
         Hotkey { mods: mods | MOD_NOREPEAT, vk }
     }
 
-    fn has(&self, m: HOT_KEY_MODIFIERS) -> bool {
+    pub fn has(&self, m: HOT_KEY_MODIFIERS) -> bool {
         self.mods.0 & m.0 != 0
+    }
+
+    /// The same key with Shift added or removed.
+    pub fn with_shift_toggled(&self) -> Hotkey {
+        Hotkey { mods: HOT_KEY_MODIFIERS(self.mods.0 ^ MOD_SHIFT.0), vk: self.vk }
+    }
+
+    /// Whether a key press inside one of our windows is this shortcut (Win is not looked at:
+    /// overlay shortcuts never use it).
+    pub fn matches(&self, vk: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
+        self.vk == vk && self.has(MOD_CONTROL) == ctrl && self.has(MOD_SHIFT) == shift && self.has(MOD_ALT) == alt
+    }
+
+    /// Checks a shortcut for use inside the snipping overlay, where the overlay's own keys
+    /// (tools, colors, editing) must keep working.
+    pub fn check_overlay(&self) -> Result<(), String> {
+        if self.has(MOD_WIN) {
+            return Err("Win shortcuts can't be used in the overlay. Use Ctrl, Alt or Shift.".into());
+        }
+        if let Some(what) = overlay_reserved(self) {
+            return Err(format!("{} already {what} in the overlay.", self.text()));
+        }
+        Ok(())
     }
 
     /// Display parts in Windows order: Win, Ctrl, Alt, Shift, key.
@@ -55,6 +78,29 @@ impl Hotkey {
         } else {
             Err(format!("{key} alone would block typing. Add Ctrl, Alt or Win."))
         }
+    }
+}
+
+/// What a fixed overlay key does, if `hk` is one (see `overlay.rs`, `on_key`). The tool keys
+/// are rebindable, so clashes with them are found by comparing shortcuts instead.
+fn overlay_reserved(hk: &Hotkey) -> Option<&'static str> {
+    let ctrl = hk.has(MOD_CONTROL);
+    let alt = hk.has(MOD_ALT);
+    let k = VIRTUAL_KEY(hk.vk as u16);
+    let plain = !ctrl && !alt; // Shift doesn't matter for these
+    let colors = b'1' as u32..b'1' as u32 + crate::theme::PALETTE.len() as u32;
+    match k {
+        VK_ESCAPE => Some("closes"),
+        VK_RETURN => Some("saves and copies"),
+        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => Some("moves the selection"),
+        VK_F4 if alt => Some("closes"),
+        _ if plain && colors.contains(&hk.vk) => Some("picks a color"),
+        _ if plain && (k == VK_OEM_4 || k == VK_OEM_6) => Some("changes the size"),
+        VK_C if ctrl && !alt => Some("saves and copies"),
+        VK_S if ctrl && !alt => Some("saves"),
+        VK_Z | VK_Y if ctrl && !alt => Some("undoes or redoes"),
+        VK_A if ctrl && !alt => Some("selects the screen"),
+        _ => None,
     }
 }
 
@@ -336,5 +382,26 @@ mod tests {
         assert!(parse("Shift+A").unwrap().check_recorded().is_err());
         assert!(parse("Space").unwrap().check_recorded().is_err());
         assert!(parse("Shift+Num5").unwrap().check_recorded().is_err());
+    }
+
+    #[test]
+    fn overlay_rules() {
+        for ok in ["Tab", "Ctrl+R", "Space", "M", "R", "Shift+M", "Alt+A", "Ctrl+Shift+R", "F2", "9", "Ctrl+1"] {
+            assert!(parse(ok).unwrap().check_overlay().is_ok(), "{ok} should be allowed");
+        }
+        for bad in ["1", "Shift+8", "[", "Esc", "Enter", "Shift+Left", "Ctrl+C", "Ctrl+Shift+Z", "Ctrl+A", "Alt+F4", "Win+R"] {
+            assert!(parse(bad).unwrap().check_overlay().is_err(), "{bad} should be refused");
+        }
+    }
+
+    #[test]
+    fn matching() {
+        let tab = parse("Tab").unwrap();
+        assert!(tab.matches(VK_TAB.0 as u32, false, false, false));
+        assert!(!tab.matches(VK_TAB.0 as u32, false, true, false));
+        assert!(tab.with_shift_toggled().matches(VK_TAB.0 as u32, false, true, false));
+        let r = parse("Ctrl+R").unwrap();
+        assert!(r.matches(b'R' as u32, true, false, false));
+        assert!(!r.matches(b'R' as u32, true, false, true));
     }
 }
