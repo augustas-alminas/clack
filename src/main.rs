@@ -12,6 +12,7 @@ mod art;
 mod capture;
 mod clipboard;
 mod config;
+mod crosshair;
 #[allow(dead_code)]
 mod cursor;
 #[cfg(feature = "devtools")]

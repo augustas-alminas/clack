@@ -33,6 +33,7 @@ use windows_numerics::Matrix3x2;
 use crate::annot::{Annot, Mosaic, Shape, Tool, TOOLS};
 use crate::capture::Capture;
 use crate::config::{Config, UiState};
+use crate::crosshair::Crosshair;
 use crate::gfx::{layout_size, Align, Gfx, Surface, W_MEDIUM, W_SEMIBOLD};
 use crate::hotkey::Hotkey;
 use crate::icons::Icon;
@@ -45,6 +46,9 @@ const TIMER_FRAME: usize = 3;
 const TOOLBAR_IN: f32 = 0.16;
 const CLOSE_FADE: f32 = 0.11;
 const DIM_IN: f32 = 0.09;
+/// From this dim up the dimmed area takes the light crosshair; below it the screen reads
+/// like the plain desktop and the system cross works as well there as anywhere.
+const DIM_LIGHT_CROSS: f32 = 0.25;
 const TOOLTIP_DELAY: f32 = 0.45;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -380,6 +384,8 @@ pub struct Overlay {
     widths: RefCell<HashMap<(&'static str, u32), f32>>,
     /// Base transform of the frame being drawn (screen offset).
     base: std::cell::Cell<Matrix3x2>,
+    /// Light crosshair for the dimmed area, where the inverting `IDC_CROSS` can vanish.
+    crosshair: Crosshair,
 }
 
 fn now() -> Instant {
@@ -442,6 +448,7 @@ impl Overlay {
             annot_version: 0,
             widths: RefCell::new(HashMap::new()),
             base: std::cell::Cell::new(Matrix3x2::identity()),
+            crosshair: Crosshair::new(),
         })
     }
 
@@ -642,6 +649,7 @@ impl Overlay {
     fn open(&mut self, g: &Gfx, cap: Capture, cfg: &Config) -> Result<()> {
         self.cfg_magnifier = cfg.magnifier;
         self.cfg_dim = cfg.dim;
+        self.crosshair.refresh();
         self.sel = None;
         self.drag = Drag::None;
         self.annots.clear();
@@ -706,7 +714,7 @@ impl Overlay {
                 force_foreground(h);
                 let _ = SetFocus(Some(h));
             }
-            if let Ok(c) = LoadCursorW(None, IDC_CROSS) {
+            if let Some(c) = self.crosshair_cursor() {
                 SetCursor(Some(c));
             }
         }
@@ -1151,6 +1159,10 @@ impl Overlay {
             WM_ERASEBKGND => Some(LRESULT(1)),
             WM_MOUSEMOVE => {
                 self.on_move(g, pt());
+                // WM_SETCURSOR comes before the move, with the previous position, and a captured
+                // drag gets none: set it again from where the mouse is now (SetCursor with the
+                // current cursor does nothing).
+                self.set_cursor(g);
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
@@ -1266,11 +1278,26 @@ impl Overlay {
                 }
             }
         };
-        unsafe {
-            if let Ok(c) = LoadCursorW(None, id) {
+        let c = if id == IDC_CROSS { self.crosshair_cursor() } else { unsafe { LoadCursorW(None, id) }.ok() };
+        if let Some(c) = c {
+            unsafe {
                 SetCursor(Some(c));
             }
         }
+    }
+
+    /// The system cross over the clear area, the light one over the dim (as `draw_frame`
+    /// dims it). A selection being dragged out has the cross on its corner, with arms over
+    /// both: the light one, whose soft edge reads on both, takes that.
+    fn crosshair_cursor(&self) -> Option<HCURSOR> {
+        let clear = self.active_rect().or(self.snap);
+        let dimmed = self.cfg_dim >= DIM_LIGHT_CROSS
+            && (matches!(self.drag, Drag::Select { moved: true, .. }) || !clear.is_some_and(|r| r.contains(self.mouse)));
+        let light = match &self.cap {
+            Some(cap) if dimmed => self.crosshair.light(cap.monitor_at(self.mouse).scale),
+            _ => None,
+        };
+        light.or_else(Crosshair::system)
     }
 
     /// Captures on the window that got the button press; moves then keep arriving there
