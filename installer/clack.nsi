@@ -14,10 +14,10 @@ SetCompressor /SOLID lzma
 !include "WinMessages.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.1.1"
+  !define VERSION "0.1.2"
 !endif
 !ifndef VERSION_QUAD
-  !define VERSION_QUAD "0.1.1.0"
+  !define VERSION_QUAD "0.1.2.0"
 !endif
 !ifndef EXE_PATH
   !define EXE_PATH "..\target\release\clack.exe"
