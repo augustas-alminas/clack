@@ -19,6 +19,7 @@ macro_rules! slot_field {
             Slot::SnipRecord => $($r)+ $cfg.snip_record_key,
             Slot::Tool(t) => match t {
                 Tool::Crop => $($r)+ $cfg.move_key,
+                Tool::Select => $($r)+ $cfg.select_key,
                 Tool::Pen => $($r)+ $cfg.pen_key,
                 Tool::Highlighter => $($r)+ $cfg.highlighter_key,
                 Tool::Arrow => $($r)+ $cfg.arrow_key,
@@ -54,7 +55,7 @@ pub enum Slot {
 /// Shortcuts registered system-wide (the others are keys inside the overlay).
 pub const SLOTS: [Slot; 4] = [Slot::Snip, Slot::Screen, Slot::Record, Slot::RecordStart];
 /// Every shortcut, global ones first (`Slot::index` is the position here).
-pub const ALL_SLOTS: [Slot; 16] = [
+pub const ALL_SLOTS: [Slot; 17] = [
     Slot::Snip,
     Slot::Screen,
     Slot::Record,
@@ -71,6 +72,7 @@ pub const ALL_SLOTS: [Slot; 16] = [
     Slot::Tool(TOOLS[7]),
     Slot::Tool(TOOLS[8]),
     Slot::Tool(TOOLS[9]),
+    Slot::Tool(TOOLS[10]),
 ];
 
 impl Slot {
@@ -115,6 +117,7 @@ impl Slot {
             Slot::SnipRecord => "snip_record_key",
             Slot::Tool(t) => match t {
                 Tool::Crop => "move_key",
+                Tool::Select => "select_key",
                 Tool::Pen => "pen_key",
                 Tool::Highlighter => "highlighter_key",
                 Tool::Arrow => "arrow_key",

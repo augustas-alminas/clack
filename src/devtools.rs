@@ -684,7 +684,7 @@ fn downscale(px: &[u8], w: u32, h: u32, k: u32) -> Vec<u8> {
 
 fn interaction(g: &Gfx, ov: &mut Overlay, mon: &crate::capture::Monitor, out: &Path, rep: &mut String) -> Result<(), String> {
     use crate::overlay::Action;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_ESCAPE, VK_RETURN};
     ov.dev_annots(g, Vec::new());
     ov.dev_scene(None, Pt::new(0.0, 0.0), Tool::Arrow, None, false);
     let a = Pt::new(mon.rect.x0 + 200.0, mon.rect.y0 + 150.0);
@@ -779,6 +779,86 @@ fn interaction(g: &Gfx, ov: &mut Overlay, mon: &crate::capture::Monitor, out: &P
     if n != 7 {
         return Err(format!("expected 7 annotations, got {n}"));
     }
+    // The Move tool (V) moves the area, also when grabbed on an annotation.
+    // Annotations: rect, arrow, 3 step numbers, text, pixelate.
+    let shifted = |r: Rect, d: (f32, f32)| Rect::new(r.x0 + d.0, r.y0 + d.1, r.x1 + d.0, r.y1 + d.1);
+    ov.dev_msg(g, WM_KEYDOWN, 'V' as usize, 0.0, 0.0);
+    let before = ov.dev_annot_bounds(g);
+    drag(ov, at(0.1, 0.4), Pt::new(at(0.1, 0.4).x + 40.0, at(0.1, 0.4).y + 10.0));
+    if ov.dev_state().0 != Some(shifted(sel, (40.0, 10.0))) || ov.dev_annot_bounds(g) != before {
+        return Err("the Move tool on an annotation did not move the area alone".into());
+    }
+    drag(ov, Pt::new(at(0.1, 0.4).x + 40.0, at(0.1, 0.4).y + 10.0), at(0.1, 0.4));
+    if ov.dev_state().0 != Some(sel) {
+        return Err("could not move the area back".into());
+    }
+    // The Select tool (S): drag an annotation by its drawn line to move it; the others stay.
+    ov.dev_msg(g, WM_KEYDOWN, 'S' as usize, 0.0, 0.0);
+    for (what, i, from) in [("rectangle edge", 0usize, at(0.1, 0.4)), ("arrow near its tip", 1, at(0.53, 0.49))] {
+        let now = ov.dev_annot_bounds(g);
+        drag(ov, from, Pt::new(from.x + 30.0, from.y + 20.0));
+        let after = ov.dev_annot_bounds(g);
+        if after[i] != shifted(now[i], (30.0, 20.0)) || after.iter().enumerate().any(|(j, r)| j != i && *r != now[j]) {
+            return Err(format!("dragging the {what} with the Select tool: {:?} -> {:?}", now[i], after[i]));
+        }
+    }
+    // The arrow is selected: its tip grip reshapes it, the other end stays.
+    let tip = Pt::new(at(0.5, 0.45).x + 30.0, at(0.5, 0.45).y + 20.0);
+    let now = ov.dev_annot_bounds(g);
+    drag(ov, tip, Pt::new(tip.x + 20.0, tip.y));
+    let after = ov.dev_annot_bounds(g);
+    if (after[1].x0 - now[1].x0 - 20.0).abs() > 0.5 || after[1].x1 != now[1].x1 || after[1].y0 != now[1].y0 {
+        return Err(format!("dragging the arrow's tip grip: {:?} -> {:?}", now[1], after[1]));
+    }
+    // Select the rectangle, pull its bottom-right grip; then restyle it with a colour key.
+    let edge = Pt::new(at(0.1, 0.4).x + 30.0, at(0.1, 0.4).y + 20.0);
+    mv(ov, edge);
+    ov.dev_msg(g, WM_LBUTTONDOWN, 1, edge.x, edge.y);
+    ov.dev_msg(g, WM_LBUTTONUP, 0, edge.x, edge.y);
+    let corner = Pt::new(at(0.45, 0.6).x + 30.0, at(0.45, 0.6).y + 20.0);
+    let now = ov.dev_annot_bounds(g);
+    drag(ov, corner, Pt::new(corner.x + 10.0, corner.y + 10.0));
+    let after = ov.dev_annot_bounds(g);
+    if after[0] != Rect::new(now[0].x0, now[0].y0, now[0].x1 + 10.0, now[0].y1 + 10.0) {
+        return Err(format!("dragging the rectangle's corner grip: {:?} -> {:?}", now[0], after[0]));
+    }
+    let looks = ov.dev_annot_looks();
+    ov.dev_msg(g, WM_KEYDOWN, '3' as usize, 0.0, 0.0);
+    let restyled = ov.dev_annot_looks();
+    if restyled[0] == looks[0] || restyled[1..] != looks[1..] {
+        return Err("a colour key did not restyle just the selected rectangle".into());
+    }
+    mv(ov, Pt::new(sel.cx(), sel.y1 - 4.0));
+    let crop = Rect::new(sel.x0, sel.y0, sel.x0 + sel.w() * 0.7, sel.y1).round();
+    let (px, w, h) = ov.dev_frame(g, crop).map_err(|e| e.to_string())?;
+    save_png(&out.join("7b-select.png"), &px, w, h)?;
+    // Delete removes the selected step number; undo brings it back.
+    let step = at(0.6, 0.15);
+    mv(ov, step);
+    ov.dev_msg(g, WM_LBUTTONDOWN, 1, step.x, step.y);
+    ov.dev_msg(g, WM_LBUTTONUP, 0, step.x, step.y);
+    ov.dev_msg(g, WM_KEYDOWN, VK_DELETE.0 as usize, 0.0, 0.0);
+    if ov.dev_state().1 != 6 {
+        return Err("Delete did not remove the selected step number".into());
+    }
+    click(ov, crate::overlay::Btn::Undo)?;
+    if ov.dev_state().1 != 7 {
+        return Err("undo did not bring the deleted step number back".into());
+    }
+    // A double-click on a text with the Select tool types in it again.
+    let tb = *ov.dev_text_bounds(g).last().ok_or("no text")?;
+    mv(ov, tb.center());
+    ov.dev_msg(g, WM_LBUTTONDOWN, 1, tb.cx(), tb.cy());
+    ov.dev_msg(g, WM_LBUTTONUP, 0, tb.cx(), tb.cy());
+    ov.dev_msg(g, WM_LBUTTONDBLCLK, 1, tb.cx(), tb.cy());
+    ov.dev_msg(g, WM_LBUTTONUP, 0, tb.cx(), tb.cy());
+    ov.dev_msg(g, WM_CHAR, '!' as usize, 0.0, 0.0);
+    ov.dev_msg(g, WM_KEYDOWN, VK_ESCAPE.0 as usize, 0.0, 0.0);
+    if ov.dev_state().1 != 7 || ov.dev_text_bounds(g).last().is_none_or(|b| b.w() <= tb.w()) {
+        return Err("double-clicking a text with the Select tool did not let me type in it".into());
+    }
+    let _ = writeln!(rep, "interaction: Move moves the area only; Select moves, reshapes, restyles, deletes and edits text");
+    ov.dev_msg(g, WM_KEYDOWN, 'B' as usize, 0.0, 0.0);
     let crop = sel.inflate(60.0).intersect(&mon.rect).unwrap();
     let crop = Rect::new(crop.x0, crop.y0, crop.x1, (sel.y1 + 110.0).min(mon.rect.y1)).round();
     let (px, w, h) = ov.dev_frame(g, crop).map_err(|e| e.to_string())?;
@@ -943,6 +1023,8 @@ fn synthetic_recording(full: &[u8], bw: u32, mon: &crate::capture::Monitor) -> R
         let cursor = Cursor { x: (bx + 100) as i32, y: 360, visible: true, shape };
         wr.push(k as u64 * 100_000, &f, None, cursor, false).map_err(|e| e.to_string())?;
     }
+    // A click just before the editor scenes' 2.4 s, where the cursor is then.
+    wr.add_click(crate::recfile::Click { t_us: 2_300_000, x: 80 + 24 * 18 + 100, y: 360, secondary: false });
     wr.finish(6_000_000).map_err(|e| e.to_string())
 }
 
@@ -1648,7 +1730,7 @@ fn record_run(
     std::thread::sleep(std::time::Duration::from_millis(300));
     let cpu0 = process_cpu_ms();
     let t = Instant::now();
-    rec.start(Spec { region, max_fps: 30, codec, verify });
+    rec.start(Spec { region, max_fps: 30, codec, scale: 1.0, verify });
     std::thread::sleep(std::time::Duration::from_secs_f64(secs));
     let o = rec.stop()?;
     let wall = ms(t);
@@ -1922,7 +2004,7 @@ fn exclude_check_run(rep: &mut String) -> Result<(), String> {
         pump();
         let rec = Recorder::arm(region);
         std::thread::sleep(std::time::Duration::from_millis(300));
-        rec.start(Spec { region, max_fps: 30, codec: Codec::Auto, verify: false });
+        rec.start(Spec { region, max_fps: 30, codec: Codec::Auto, scale: 1.0, verify: false });
         let t = Instant::now();
         while t.elapsed().as_millis() < 1000 {
             pump();
@@ -2048,7 +2130,7 @@ fn export_bench_run(out: &Path, rep: &mut String, mp4: bool) -> Result<(), Strin
                 ow &= !1;
                 oh &= !1;
             }
-            let spec = Spec { t0: 0, t1: end, fps, w: ow, h: oh, cursor, mp4 };
+            let spec = Spec { t0: 0, t1: end, fps, w: ow, h: oh, cursor, clicks: cursor, mp4 };
             let t = Instant::now();
             let mut first_progress = None;
             let enc = encode_blocking(&rec, spec, &mut |p, _| {

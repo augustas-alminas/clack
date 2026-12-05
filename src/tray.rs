@@ -287,7 +287,50 @@ pub fn set_autostart(enable: bool) -> bool {
     }
 }
 
-/// If autostart is on but points at a different exe (moved/rebuilt), refresh it.
+/// The exe a registered command line starts: its first argument, quoted or not.
+fn command_exe(command: &str) -> Option<std::path::PathBuf> {
+    let c = command.trim_start();
+    let exe = match c.strip_prefix('"') {
+        Some(rest) => &rest[..rest.find('"')?],
+        None => c.split_whitespace().next()?,
+    };
+    (!exe.is_empty()).then(|| std::path::PathBuf::from(exe))
+}
+
+/// Where the installer recorded the installed copy.
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Clack";
+
+/// The installed copy's exe, when Clack is installed.
+fn installed_exe() -> Option<std::path::PathBuf> {
+    let dir = reg_string(HKEY_CURRENT_USER, UNINSTALL_KEY, Some("InstallLocation"))?;
+    let dir = dir.trim();
+    (!dir.is_empty()).then(|| std::path::Path::new(dir).join("clack.exe"))
+}
+
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+}
+
+/// Whether a registration that runs `command` should be pointed at `exe` (the running copy):
+/// when the exe it names is gone (that copy was moved or deleted), or when `exe` is the
+/// installed copy and the registration names another. Any other copy that runs (a portable
+/// one, a development build) leaves a working registration alone.
+fn should_repoint(command: &str, exe: &std::path::Path, installed: Option<&std::path::Path>) -> bool {
+    let Some(old) = command_exe(command) else { return true };
+    if same_path(&old, exe) {
+        return false;
+    }
+    installed.is_some_and(|i| same_path(i, exe)) || !old.is_file()
+}
+
+/// Whether a registration that runs `command` should be pointed at the running exe.
+fn stale_command(command: &str) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    should_repoint(command, &exe, installed_exe().as_deref())
+}
+
+/// If autostart is on but runs another copy that is gone, or this is the installed copy,
+/// points it at this one. Checks the file system: call it off the UI thread.
 pub fn refresh_autostart_path() {
     unsafe {
         let mut buf = [0u16; 1024];
@@ -302,13 +345,9 @@ pub fn refresh_autostart_path() {
             Some(&mut size),
         )
         .is_ok()
+            && stale_command(&from_wide(&buf))
         {
-            let current = from_wide(&buf);
-            if let Ok(exe) = std::env::current_exe() {
-                if !current.contains(&exe.display().to_string()) {
-                    set_autostart(true);
-                }
-            }
+            set_autostart(true);
         }
     }
 }
@@ -402,13 +441,11 @@ pub fn register_screenclip() -> bool {
     ok
 }
 
-/// If Clack is registered for `ms-screenclip:` but with a different exe (moved/rebuilt), refresh it.
+/// Likewise for the `ms-screenclip:` registration. Call it off the UI thread.
 pub fn refresh_screenclip_path() {
     let Some(command) = reg_string(HKEY_CURRENT_USER, SCREENCLIP_COMMAND_KEY, None) else { return };
-    if let Ok(exe) = std::env::current_exe() {
-        if !command.contains(&exe.display().to_string()) {
-            register_screenclip();
-        }
+    if stale_command(&command) {
+        register_screenclip();
     }
 }
 
@@ -522,6 +559,35 @@ mod tests {
         assert!(is_screenclip_choice(None, Some("clack.SCREENCLIP")));
         assert!(!is_screenclip_choice(None, Some(other)));
         assert!(!is_screenclip_choice(None, None));
+    }
+
+    #[test]
+    fn command_exe_reads_the_first_argument() {
+        let exe = |c: &str| command_exe(c).map(|p| p.display().to_string());
+        assert_eq!(exe(r#""C:\Program Files\Clack\clack.exe" --background"#).as_deref(), Some(r"C:\Program Files\Clack\clack.exe"));
+        assert_eq!(exe(r#""C:\x\clack.exe" "%1""#).as_deref(), Some(r"C:\x\clack.exe"));
+        assert_eq!(exe(r"C:\x\clack.exe --background").as_deref(), Some(r"C:\x\clack.exe"));
+        assert_eq!(exe(r#""C:\x\clack.exe"#), None);
+        assert_eq!(exe(""), None);
+        assert_eq!(exe(r#""""#), None);
+    }
+
+    #[test]
+    fn repoint_only_from_a_missing_exe_or_to_the_installed_copy() {
+        // An exe that exists (this test binary) and one that doesn't.
+        let other = std::env::current_exe().unwrap();
+        let gone = other.with_file_name("clack-moved-away-for-this-test.exe");
+        let me = std::path::Path::new(r"C:\dev\clack\target\release\clack.exe");
+        let cmd = |p: &std::path::Path| format!("\"{}\" --background", p.display());
+        let installed = Some(me);
+        assert!(!should_repoint(&cmd(me), me, None), "already this copy");
+        let upper = std::path::PathBuf::from(me.to_string_lossy().to_uppercase());
+        assert!(!should_repoint(&cmd(&upper), me, None), "case does not matter");
+        assert!(!should_repoint(&cmd(&other), me, None), "another copy that works stays");
+        assert!(should_repoint(&cmd(&gone), me, None), "a copy that is gone is replaced");
+        assert!(should_repoint(&cmd(&other), me, installed), "the installed copy takes it back");
+        assert!(should_repoint("garbage \"", me, None));
+        assert!(should_repoint("", me, None));
     }
 
     #[test]

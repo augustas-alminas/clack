@@ -1,7 +1,8 @@
 //! Recording export to GIF or MP4.
 //!
 //! The trimmed range is sampled at the output frame rate: each output frame shows the
-//! recording's frame at that time, with the cursor drawn in, scaled down with an area filter.
+//! recording's frame at that time, with the cursor and click highlights drawn in, scaled down
+//! with an area filter.
 //! Output frames that look the same as the one before are merged into one longer frame, and
 //! each frame stores only the box of pixels that changed, with the unchanged pixels inside it
 //! transparent. Frames are quantized (`quant.rs`) and LZW-compressed in parallel, then written
@@ -23,10 +24,12 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+use crate::cursor::{self, Pointer};
 use crate::quant;
-use crate::recfile::{PixRect, Player, Recording, NO_SHAPE};
+use crate::recfile::{PixRect, Player, Recording};
 
-/// What to export: the time range (microseconds), frame rate, output size, cursor on or off.
+/// What to export: the time range (microseconds), frame rate, output size, cursor and click
+/// highlights on or off.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Spec {
     pub t0: u64,
@@ -35,8 +38,15 @@ pub struct Spec {
     pub w: u32,
     pub h: u32,
     pub cursor: bool,
+    pub clicks: bool,
     /// MP4 (H.264) instead of GIF.
     pub mp4: bool,
+}
+
+impl Spec {
+    fn pointer(&self) -> Pointer {
+        Pointer { cursor: self.cursor, clicks: self.clicks }
+    }
 }
 
 pub struct Encoded {
@@ -189,15 +199,18 @@ fn encode_mp4(rec: &Arc<Recording>, spec: Spec, ctl: &Ctl, progress: &mut dyn Fn
     let mut r = Renderer::new(rec.clone(), ow, oh, threads);
     let mut nv12 = vec![0u8; ow * oh * 3 / 2];
     let (mut pace, mut last) = (None, None);
+    let pointer = spec.pointer();
     for k in 0..slots.n {
         if ctl.cancelled() {
             return Err(CANCELLED.into());
         }
         ctl.pace(&mut pace);
-        let i = rec.frame_at(slots.time(k));
-        if last != Some(i) {
-            last = Some(i);
-            if let Some(b) = r.advance(i, spec.cursor).map_err(|e| format!("Couldn't read the recording: {e}"))? {
+        let t = slots.time(k);
+        let i = rec.frame_at(t);
+        let key = (i, cursor::anim_key(rec, t, pointer));
+        if last != Some(key) {
+            last = Some(key);
+            if let Some(b) = r.advance(i, t, pointer).map_err(|e| format!("Couldn't read the recording: {e}"))? {
                 r.commit(b);
                 crate::mp4::to_nv12(&r.cur, ow, oh, b.x, b.y, b.x + b.w, b.y + b.h, &mut nv12, threads);
             }
@@ -258,17 +271,20 @@ fn encode_gif(rec: &Arc<Recording>, spec: Spec, ctl: &Ctl, progress: &mut dyn Fn
             let mut pace = None;
             let mut r = Renderer::new(rec.clone(), ow, oh, threads);
             let (mut last, mut seq) = (None, 0usize);
+            let pointer = spec.pointer();
             for k in 0..n {
                 if ctl.cancelled() {
                     return Err(CANCELLED.into());
                 }
                 ctl.pace(&mut pace);
-                let i = rec.frame_at(time(k));
-                if last == Some(i) {
+                let t = time(k);
+                let i = rec.frame_at(t);
+                let key = (i, cursor::anim_key(rec, t, pointer));
+                if last == Some(key) {
                     continue; // same picture: the frame before lasts longer
                 }
-                last = Some(i);
-                let changed = r.advance(i, spec.cursor).map_err(|e| format!("Couldn't read the recording: {e}"))?;
+                last = Some(key);
+                let changed = r.advance(i, t, pointer).map_err(|e| format!("Couldn't read the recording: {e}"))?;
                 if let Some(b) = changed {
                     let mut job = r.frame_job(b);
                     job.seq = seq;
@@ -467,7 +483,7 @@ fn resample_band(src: &[u8], sw: usize, sh: usize, ax: &Axis, ay: &Axis, out: &m
     }
 }
 
-/// Plays the recording and turns frames into output frames (cursor drawn in, scaled,
+/// Plays the recording and turns frames into output frames (pointer drawn in, scaled,
 /// compared with what the GIF shows so far).
 struct Renderer {
     rec: Arc<Recording>,
@@ -481,9 +497,9 @@ struct Renderer {
     /// The output picture now, and what the GIF shows so far.
     cur: Vec<u8>,
     shown: Vec<u8>,
-    /// Where the cursor was drawn last (source pixels).
-    cursor_at: Option<PixRect>,
-    patch: Vec<u8>,
+    /// Where the pointer was drawn last (source pixels), and the canvas pixels under it.
+    pointer_at: Vec<PixRect>,
+    patches: Vec<Vec<u8>>,
     first: bool,
     /// The last `advance` was the first frame (all of it counts as changed).
     full: bool,
@@ -504,8 +520,8 @@ impl Renderer {
             threads,
             cur: vec![0; ow * oh * 4],
             shown: vec![0; ow * oh * 4],
-            cursor_at: None,
-            patch: Vec::new(),
+            pointer_at: Vec::new(),
+            patches: Vec::new(),
             first: true,
             full: false,
         }
@@ -573,39 +589,30 @@ impl Renderer {
         (x1 > x0).then(|| PixRect::new(x0, y0, x1 - x0, y1 - y0))
     }
 
-    /// Brings the output to recording frame `i` and returns the box where it differs from what
-    /// was last taken (`frame_job` / `commit`). None when nothing visible changed.
-    fn advance(&mut self, i: usize, cursor: bool) -> std::io::Result<Option<PixRect>> {
+    /// Brings the output to recording frame `i` at time `t` and returns the box where it
+    /// differs from what was last taken (`frame_job` / `commit`). None when nothing visible
+    /// changed.
+    fn advance(&mut self, i: usize, t: u64, pointer: Pointer) -> std::io::Result<Option<PixRect>> {
         let (sw, sh) = (self.sw, self.sh);
         let mut dirty = self.player.seek(i)?;
         if self.first {
             dirty = vec![PixRect::new(0, 0, sw, sh)];
         }
-        if let Some(p) = self.cursor_at.take() {
-            dirty.push(p);
-        }
-        // Cursor: drawn into the canvas for scaling, the pixels under it put back afterwards.
-        let mut drawn = None;
-        let c = self.rec.frames[i].cursor;
-        if cursor && c.visible && c.shape != NO_SHAPE {
-            if let Some(shape) = self.rec.shapes.get(c.shape as usize) {
-                let (cw, ch) = crate::cursor::size(shape);
-                let x0 = c.x.max(0) as usize;
-                let y0 = c.y.max(0) as usize;
-                let x1 = ((c.x + cw).max(0) as usize).min(sw);
-                let y1 = ((c.y + ch).max(0) as usize).min(sh);
-                if x1 > x0 && y1 > y0 {
-                    let r = PixRect::new(x0, y0, x1 - x0, y1 - y0);
-                    self.patch.clear();
-                    for y in r.y..r.y + r.h {
-                        let o = (y * sw + r.x) * 4;
-                        self.patch.extend_from_slice(&self.player.canvas[o..o + r.w * 4]);
-                    }
-                    crate::cursor::draw(shape, c.x, c.y, &mut self.player.canvas, sw, sh);
-                    dirty.push(r);
-                    drawn = Some(r);
-                }
+        dirty.append(&mut self.pointer_at);
+        // Pointer: drawn into the canvas for scaling, the pixels under it put back afterwards
+        // (the boxes don't overlap, so each patch holds clean pixels).
+        let drawn = cursor::pointer_boxes(&self.rec, i, t, pointer);
+        self.patches.resize_with(drawn.len(), Vec::new);
+        for (r, patch) in drawn.iter().zip(&mut self.patches) {
+            patch.clear();
+            for y in r.y..r.y + r.h {
+                let o = (y * sw + r.x) * 4;
+                patch.extend_from_slice(&self.player.canvas[o..o + r.w * 4]);
             }
+        }
+        if !drawn.is_empty() {
+            cursor::draw_pointer(&self.rec, i, t, pointer, &mut self.player.canvas, sw, sh, 0, 0);
+            dirty.extend_from_slice(&drawn);
         }
         if dirty.len() > MAX_RECTS {
             let b = dirty.iter().fold(dirty[0], |a, r| union(a, *r));
@@ -615,13 +622,13 @@ impl Renderer {
         for r in &out {
             self.draw_out(*r);
         }
-        if let Some(r) = drawn {
+        for (r, patch) in drawn.iter().zip(&self.patches) {
             for (k, y) in (r.y..r.y + r.h).enumerate() {
                 let o = (y * sw + r.x) * 4;
-                self.player.canvas[o..o + r.w * 4].copy_from_slice(&self.patch[k * r.w * 4..(k + 1) * r.w * 4]);
+                self.player.canvas[o..o + r.w * 4].copy_from_slice(&patch[k * r.w * 4..(k + 1) * r.w * 4]);
             }
-            self.cursor_at = Some(r);
         }
+        self.pointer_at = drawn;
         let first = std::mem::take(&mut self.first);
         self.full = first;
         if first {
@@ -680,8 +687,16 @@ mod tests {
 
     /// The same at `w` × `h`, the box `k` times bigger and faster.
     fn recording_sized(w: usize, h: usize, k: usize) -> (Arc<Recording>, Vec<Vec<u8>>) {
+        recording_with(w, h, k, &[])
+    }
+
+    /// The same with mouse clicks.
+    fn recording_with(w: usize, h: usize, k: usize, clicks: &[crate::recfile::Click]) -> (Arc<Recording>, Vec<Vec<u8>>) {
         let path = std::env::temp_dir().join(format!("clack-test-gif-{}-{:?}.clkr", std::process::id(), std::thread::current().id()));
         let mut wr = Writer::create(&path, w, h, Codec::Auto).unwrap();
+        for c in clicks {
+            wr.add_click(*c);
+        }
         let mut frames = Vec::new();
         let s = k;
         for k in 0..10usize {
@@ -731,7 +746,7 @@ mod tests {
     #[test]
     fn gif_round_trip_is_exact_and_timed() {
         let (rec, frames) = recording();
-        let spec = Spec { t0: 0, t1: 2_000_000, fps: 20, w: 64, h: 48, cursor: false, mp4: false };
+        let spec = Spec { t0: 0, t1: 2_000_000, fps: 20, w: 64, h: 48, cursor: false, clicks: false, mp4: false };
         let out = encode_blocking(&rec, spec, &mut |_, _| {}).unwrap();
         let (w, h, got) = decode(&out.bytes);
         assert_eq!((w, h), (64, 48));
@@ -751,9 +766,32 @@ mod tests {
     }
 
     #[test]
+    fn click_highlight_animates_then_leaves_no_trace() {
+        // A click in the still second, below the moving box.
+        let click = crate::recfile::Click { t_us: 1_200_000, x: 40, y: 34, secondary: false };
+        let (rec, frames) = recording_with(64, 48, 1, &[click]);
+        let spec = Spec { t0: 0, t1: 2_000_000, fps: 20, w: 64, h: 48, cursor: false, clicks: true, mp4: false };
+        let out = encode_blocking(&rec, spec, &mut |_, _| {}).unwrap();
+        let (_, _, got) = decode(&out.bytes);
+        // 10 pictures, then the ring in each 50 ms slot from 1.20 to 1.65 s, then one frame
+        // that takes it away again.
+        assert_eq!(got.len(), 10 + 10 + 1);
+        assert_eq!(got.iter().map(|(d, _)| *d as u32).sum::<u32>(), 200);
+        let at = |px: &[u8], x: usize, y: usize| px[(y * 64 + x) * 4..(y * 64 + x) * 4 + 3].to_vec();
+        let ring = at(&got[10].1, 40 + 6, 34);
+        assert!(ring[2] > ring[0] + 60, "the ring shows at the press (RGB {ring:?})");
+        for (a, b) in got.last().unwrap().1.as_chunks::<4>().0.iter().zip(frames[9].as_chunks::<4>().0) {
+            assert_eq!([a[0], a[1], a[2]], [b[2], b[1], b[0]], "no trace of the ring at the end");
+        }
+        // Off: the click changes nothing.
+        let off = encode_blocking(&rec, Spec { clicks: false, ..spec }, &mut |_, _| {}).unwrap();
+        assert_eq!(decode(&off.bytes).2.len(), 10);
+    }
+
+    #[test]
     fn trimmed_and_scaled() {
         let (rec, _) = recording();
-        let spec = Spec { t0: 250_000, t1: 650_000, fps: 10, w: 32, h: 24, cursor: false, mp4: false };
+        let spec = Spec { t0: 250_000, t1: 650_000, fps: 10, w: 32, h: 24, cursor: false, clicks: false, mp4: false };
         let out = encode_blocking(&rec, spec, &mut |_, _| {}).unwrap();
         let (w, h, got) = decode(&out.bytes);
         assert_eq!((w, h), (32, 24));
@@ -767,7 +805,7 @@ mod tests {
     #[test]
     fn mp4_round_trip() {
         let (rec, frames) = recording_sized(320, 240, 5);
-        let spec = Spec { t0: 0, t1: 2_000_000, fps: 30, w: 320, h: 240, cursor: false, mp4: true };
+        let spec = Spec { t0: 0, t1: 2_000_000, fps: 30, w: 320, h: 240, cursor: false, clicks: false, mp4: true };
         let out = encode_blocking(&rec, spec, &mut |_, _| {}).unwrap();
         assert_eq!(out.frames, 60, "constant rate: every slot");
         let _mf = crate::mp4::Mf::start().unwrap();

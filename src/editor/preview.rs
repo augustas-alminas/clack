@@ -1,7 +1,8 @@
 //! The editor's preview image: one GPU bitmap the size of the recording, kept in step with the
 //! player. Showing a frame uploads only the rectangles that changed, then restores the patch
-//! under the previous cursor and draws the cursor on a small patch (exactly, including the
-//! inverting cursor types), so playback costs little more than the changes themselves.
+//! under the previous pointer and draws the pointer (cursor and click highlights) on a small
+//! patch (exactly, including the inverting cursor types), so playback costs little more than
+//! the changes themselves.
 
 use std::sync::Arc;
 
@@ -9,8 +10,9 @@ use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_U;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
+use crate::cursor::{self, Pointer};
 use crate::gfx::Gfx;
-use crate::recfile::{PixRect, Player, Recording, NO_SHAPE};
+use crate::recfile::{PixRect, Player, Recording};
 
 /// More changed rectangles than this are uploaded as their bounding box.
 const MAX_UPLOADS: usize = 32;
@@ -18,10 +20,10 @@ const MAX_UPLOADS: usize = 32;
 pub struct Preview {
     player: Player<Arc<Recording>>,
     bitmap: Option<ID2D1Bitmap1>,
-    /// Frame index and cursor setting the bitmap currently shows.
-    shown: Option<(usize, bool)>,
-    /// Where the cursor was drawn on the bitmap (to restore from the canvas).
-    cursor_patch: Option<PixRect>,
+    /// Frame index, pointer setting and highlight moment the bitmap currently shows.
+    shown: Option<(usize, Pointer, Option<u64>)>,
+    /// Where the pointer was drawn on the bitmap (to restore from the canvas).
+    pointer_patch: Vec<PixRect>,
     patch: Vec<u8>,
     /// Last `show`: time spent decoding and uploading (microseconds).
     pub decode_us: u32,
@@ -30,7 +32,7 @@ pub struct Preview {
 
 impl Preview {
     pub fn new(rec: Arc<Recording>) -> Preview {
-        Preview { player: Player::new(rec), bitmap: None, shown: None, cursor_patch: None, patch: Vec::new(), decode_us: 0, upload_us: 0 }
+        Preview { player: Player::new(rec), bitmap: None, shown: None, pointer_patch: Vec::new(), patch: Vec::new(), decode_us: 0, upload_us: 0 }
     }
 
     pub fn recording(&self) -> &Recording {
@@ -45,12 +47,14 @@ impl Preview {
     pub fn reset_device(&mut self) {
         self.bitmap = None;
         self.shown = None;
-        self.cursor_patch = None;
+        self.pointer_patch.clear();
     }
 
-    /// Brings the bitmap to frame `i` (with or without the cursor). Returns whether it changed.
-    pub fn show(&mut self, g: &Gfx, i: usize, cursor: bool) -> Result<bool> {
-        if self.shown == Some((i, cursor)) && self.bitmap.is_some() {
+    /// Brings the bitmap to frame `i` at time `at`, with the pointer `p` asks for. Returns
+    /// whether it changed.
+    pub fn show(&mut self, g: &Gfx, i: usize, at: u64, p: Pointer) -> Result<bool> {
+        let key = (i, p, cursor::anim_key(self.recording(), at, p));
+        if self.shown == Some(key) && self.bitmap.is_some() {
             return Ok(false);
         }
         let t = std::time::Instant::now();
@@ -64,9 +68,7 @@ impl Preview {
         } else {
             uploads.extend(changed);
         }
-        if let Some(p) = self.cursor_patch.take() {
-            uploads.push(p);
-        }
+        uploads.append(&mut self.pointer_patch);
         if uploads.len() > MAX_UPLOADS {
             let b = uploads.iter().fold(uploads[0], |a, r| union(a, *r));
             uploads = vec![b];
@@ -76,32 +78,19 @@ impl Preview {
             upload(&bmp, &self.player.canvas, w, *r)?;
         }
 
-        // Cursor: drawn into a copy of the canvas under it, uploaded as one small patch.
-        if cursor {
-            let rec = self.player.recording();
-            let e = rec.frames.get(i).copied();
-            if let Some(c) = e.map(|e| e.cursor).filter(|c| c.visible && c.shape != NO_SHAPE) {
-                if let Some(shape) = rec.shapes.get(c.shape as usize) {
-                    let (sw, sh) = crate::cursor::size(shape);
-                    let x0 = c.x.max(0) as usize;
-                    let y0 = c.y.max(0) as usize;
-                    let x1 = ((c.x + sw).max(0) as usize).min(w);
-                    let y1 = ((c.y + sh).max(0) as usize).min(h);
-                    if x1 > x0 && y1 > y0 {
-                        let r = PixRect::new(x0, y0, x1 - x0, y1 - y0);
-                        self.patch.clear();
-                        for y in r.y..r.y + r.h {
-                            let o = (y * w + r.x) * 4;
-                            self.patch.extend_from_slice(&self.player.canvas[o..o + r.w * 4]);
-                        }
-                        crate::cursor::draw(shape, c.x - r.x as i32, c.y - r.y as i32, &mut self.patch, r.w, r.h);
-                        copy_to(&bmp, &self.patch, r)?;
-                        self.cursor_patch = Some(r);
-                    }
-                }
+        // Pointer: drawn into copies of the canvas under it, uploaded as small patches.
+        let rec = self.player.recording();
+        for r in cursor::pointer_boxes(rec, i, at, p) {
+            self.patch.clear();
+            for y in r.y..r.y + r.h {
+                let o = (y * w + r.x) * 4;
+                self.patch.extend_from_slice(&self.player.canvas[o..o + r.w * 4]);
             }
+            cursor::draw_pointer(rec, i, at, p, &mut self.patch, r.w, r.h, r.x as i32, r.y as i32);
+            copy_to(&bmp, &self.patch, r)?;
+            self.pointer_patch.push(r);
         }
-        self.shown = Some((i, cursor));
+        self.shown = Some(key);
         self.upload_us = t.elapsed().as_micros() as u32;
         Ok(true)
     }
