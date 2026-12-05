@@ -1,6 +1,6 @@
 [package]
 name = "clack"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 description = "Fast, native Windows screen snipper, annotator, and GIF/MP4 recorder"
 license = "MIT"
