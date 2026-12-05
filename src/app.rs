@@ -297,8 +297,12 @@ pub fn run(start: Start) -> i32 {
         app.dup.warm(&app.gfx);
         app.tray.add("Clack");
         let hk_err = ALL_SLOTS.iter().filter_map(|s| app.register_slot(*s)).next();
-        tray::refresh_autostart_path();
-        tray::refresh_screenclip_path();
+        // Off the UI thread: whether the registered exe still exists can take long on a
+        // network path.
+        let _ = std::thread::Builder::new().name("clack registrations".into()).spawn(|| {
+            tray::refresh_autostart_path();
+            tray::refresh_screenclip_path();
+        });
         if app.cfg.check_updates
             && updater::unix_now().saturating_sub(ui.last_update_check) >= updater::AUTO_CHECK_INTERVAL_SECS
         {
