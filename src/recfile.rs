@@ -5,7 +5,8 @@
 //! parallel when there is enough of them). Now and then a frame stores the whole region (a key
 //! frame), so a player seeks by decoding one key plus a bounded run of changes. The mouse
 //! cursor is not in the pixels: every frame carries its position and shape id, and each shape is
-//! stored once, so the cursor can be shown or hidden after recording.
+//! stored once, so the cursor can be shown or hidden after recording. Mouse clicks (for click
+//! highlights) are kept with the index in memory, not in the file.
 //!
 //! The file lives in the temp folder and is deleted when its handle closes (also on a crash).
 //! GIF and MP4 are rendered from it at export.
@@ -115,6 +116,17 @@ impl Default for Cursor {
     }
 }
 
+/// A mouse button press during the recording, at the pointer's hot spot in region pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Click {
+    /// Time since the start of the recording (pauses removed).
+    pub t_us: u64,
+    pub x: i32,
+    pub y: i32,
+    /// The secondary (usually right) button.
+    pub secondary: bool,
+}
+
 /// A pointer shape as Desktop Duplication delivers it (`kind`: 1 monochrome, 2 color,
 /// 4 masked color).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,6 +181,7 @@ pub struct Writer {
     offset: u64,
     frames: Vec<FrameEntry>,
     shapes: Vec<CursorShape>,
+    clicks: Vec<Click>,
     last_cursor: Cursor,
     has_key: bool,
     key_bytes: u64,
@@ -213,6 +226,7 @@ impl Writer {
             offset: HEADER_LEN,
             frames: Vec::new(),
             shapes: Vec::new(),
+            clicks: Vec::new(),
             last_cursor: Cursor::default(),
             has_key: false,
             key_bytes: 0,
@@ -247,6 +261,14 @@ impl Writer {
         self.write_record(TAG_SHAPE, &p)?;
         self.shapes.push(s);
         Ok(id)
+    }
+
+    /// Adds a click (in time order: an earlier time is taken as the last one's).
+    pub fn add_click(&mut self, mut c: Click) {
+        if let Some(last) = self.clicks.last() {
+            c.t_us = c.t_us.max(last.t_us);
+        }
+        self.clicks.push(c);
     }
 
     /// Adds a frame. `img` is the whole region (top-down BGRA, stride = width * 4). `hint`
@@ -357,6 +379,8 @@ impl Writer {
             bytes: self.offset,
             frames: self.frames,
             shapes: self.shapes,
+            clicks: self.clicks,
+            scale: 1.0,
             threads,
         })
     }
@@ -380,6 +404,10 @@ pub struct Recording {
     pub bytes: u64,
     pub frames: Vec<FrameEntry>,
     pub shapes: Vec<CursorShape>,
+    /// Button presses, in time order.
+    pub clicks: Vec<Click>,
+    /// DPI scale of the monitor it was recorded on (sizes the click highlights).
+    pub scale: f32,
     threads: usize,
 }
 

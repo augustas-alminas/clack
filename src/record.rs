@@ -7,7 +7,9 @@
 //! region-sized staging texture, reads them into a CPU copy of the region (rotated into
 //! desktop orientation on rotated monitors) and hands that to the stream writer, which diffs
 //! tiles and compresses what changed. The cursor comes separately from the duplication and is
-//! stored as its own track.
+//! stored as its own track. Mouse clicks are not in the duplication at all: a small thread
+//! listens to raw mouse input (no input hook) and the recorder keeps the presses inside the
+//! region.
 //!
 //! Lifecycle: `arm` (creates the device, waits) → `start` → `pause`/`resume` → `stop` (returns
 //! the recording) or drop (cancels and deletes it).
@@ -17,16 +19,24 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::core::Interface;
-use windows::Win32::Foundation::{POINT, RECT};
+use windows::core::{w, Interface};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, PostThreadMessageW, RegisterClassW, WindowFromPoint,
+    HWND_MESSAGE, MSG, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, SM_SWAPBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_QUIT, WNDCLASSW,
+};
 
-use crate::recfile::{Codec, Cursor, CursorShape, PixRect, Recording, Writer};
+use crate::recfile::{Click, Codec, Cursor, CursorShape, PixRect, Recording, Writer};
 
 const ARMED: u8 = 0;
 const RUNNING: u8 = 1;
@@ -43,8 +53,144 @@ pub struct Spec {
     pub region: RECT,
     pub max_fps: u32,
     pub codec: Codec,
+    /// DPI scale of the monitor (stored with the recording: it sizes the click highlights).
+    pub scale: f32,
     /// Harness: also read the whole region every frame and compare (slow).
     pub verify: bool,
+}
+
+/// A button press as the click watcher saw it: QPC time and screen position.
+#[derive(Clone, Copy, Debug)]
+struct RawClick {
+    qpc: i64,
+    x: i32,
+    y: i32,
+    secondary: bool,
+}
+
+/// Collects mouse button presses while the recording runs, through raw input on its own
+/// thread (a message-only window registered as an input sink: no hook in the input path, and
+/// no press is too short to see). Stops when dropped.
+struct ClickWatch {
+    seen: Arc<Mutex<Vec<RawClick>>>,
+    /// The watcher thread and its id (for WM_QUIT), when it is listening.
+    thread: Option<(u32, JoinHandle<()>)>,
+}
+
+impl ClickWatch {
+    fn start() -> ClickWatch {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let v = seen.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::Builder::new().name("clack clicks".into()).spawn(move || watch_clicks(&v, &tx)).ok();
+        // The thread says when it listens (its id), or that it couldn't (and then ends).
+        let thread = handle.and_then(|h| match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Some(id)) => Some((id, h)),
+            Ok(None) => {
+                let _ = h.join();
+                None
+            }
+            Err(_) => None,
+        });
+        ClickWatch { seen, thread }
+    }
+
+    fn take(&self) -> Vec<RawClick> {
+        self.seen.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
+    }
+}
+
+impl Drop for ClickWatch {
+    fn drop(&mut self) {
+        if let Some((id, h)) = self.thread.take() {
+            unsafe {
+                let _ = PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+            let _ = h.join();
+        }
+    }
+}
+
+fn watch_clicks(seen: &Mutex<Vec<RawClick>>, ready: &std::sync::mpsc::Sender<Option<u32>>) {
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
+        let class = w!("clack.clicks");
+        let wc = WNDCLASSW { lpfnWndProc: Some(clicks_proc), hInstance: hinst, lpszClassName: class, ..Default::default() };
+        RegisterClassW(&wc); // fails harmlessly when a previous recording registered it
+        let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), class, None, WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hinst), None) else {
+            let _ = ready.send(None);
+            return;
+        };
+        let size = std::mem::size_of::<RAWINPUTDEVICE>() as u32;
+        // Generic desktop page, mouse usage.
+        let mouse = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x02, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd };
+        if RegisterRawInputDevices(&[mouse], size).is_err() {
+            let _ = DestroyWindow(hwnd);
+            let _ = ready.send(None);
+            return;
+        }
+        let _ = ready.send(Some(GetCurrentThreadId()));
+        // Raw input reports the physical buttons; with swapped buttons the right one is the
+        // primary.
+        let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if msg.message == WM_INPUT {
+                let (left, right) = buttons_down(HRAWINPUT(msg.lParam.0 as *mut _));
+                for (down, physical_right) in [(left, false), (right, true)] {
+                    let mut p = POINT::default();
+                    if down && GetCursorPos(&mut p).is_ok() && !own_window_at(p) {
+                        if let Ok(mut v) = seen.lock() {
+                            v.push(RawClick { qpc: qpc_now(), x: p.x, y: p.y, secondary: physical_right != swapped });
+                        }
+                    }
+                }
+            }
+            DispatchMessageW(&msg);
+        }
+        let remove = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x02, dwFlags: RIDEV_REMOVE, hwndTarget: HWND::default() };
+        let _ = RegisterRawInputDevices(&[remove], size);
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+unsafe extern "system" fn clicks_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// Which buttons (physical left, right) went down in a raw input message.
+fn buttons_down(h: HRAWINPUT) -> (bool, bool) {
+    let mut ri = RAWINPUT::default();
+    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+    let got = unsafe { GetRawInputData(h, RID_INPUT, Some(&mut ri as *mut RAWINPUT as *mut _), &mut size, std::mem::size_of::<RAWINPUTHEADER>() as u32) };
+    if got == u32::MAX || got == 0 || ri.header.dwType != RIM_TYPEMOUSE.0 {
+        return (false, false);
+    }
+    let flags = unsafe { ri.data.mouse.Anonymous.Anonymous.usButtonFlags } as u32;
+    (flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0, flags & RI_MOUSE_RIGHT_BUTTON_DOWN != 0)
+}
+
+/// Where and when a press lands in the recording: region pixels and recording time. None
+/// when it is outside the region (whose top-left is `origin` on the screen and size `size`)
+/// or before `floor` (during a pause); `paused` is the paused time so far, in QPC ticks.
+fn place_click(c: &RawClick, origin: (i32, i32), size: (usize, usize), t0: i64, freq: i64, (paused, floor): (i64, i64)) -> Option<Click> {
+    let (x, y) = (c.x - origin.0, c.y - origin.1);
+    let inside = x >= 0 && y >= 0 && (x as usize) < size.0 && (y as usize) < size.1;
+    (inside && c.qpc >= floor).then(|| Click { t_us: qpc_us(c.qpc - t0 - paused, freq), x, y, secondary: c.secondary })
+}
+
+/// Whether one of Clack's windows is at `p` (the record bar: its clicks are not part of the
+/// recording).
+fn own_window_at(p: POINT) -> bool {
+    unsafe {
+        let hwnd = WindowFromPoint(p);
+        if hwnd.is_invalid() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid == GetCurrentProcessId()
+    }
 }
 
 /// What the record bar shows.
@@ -548,6 +694,16 @@ fn run(at: RECT, ctl: &Ctl) -> Result<Outcome, String> {
     let mut pause_start: Option<i64> = None;
     let mut warning = None;
     let mut last_retry = Instant::now();
+    let clicks = ClickWatch::start();
+    // Presses inside the region, on the recording's clock; those during a pause are dropped.
+    let origin = (out.desk.left + geo.x0, out.desk.top + geo.y0);
+    let keep_clicks = |writer: &mut Writer, raw: Vec<RawClick>, paused_qpc: i64, floor_qpc: i64| {
+        for c in &raw {
+            if let Some(c) = place_click(c, origin, (geo.rw, geo.rh), t0, freq, (paused_qpc, floor_qpc)) {
+                writer.add_click(c);
+            }
+        }
+    };
 
     loop {
         match ctl.state.load(Ordering::SeqCst) {
@@ -570,6 +726,7 @@ fn run(at: RECT, ctl: &Ctl) -> Result<Outcome, String> {
             }
         }
         ctl.live.lock().unwrap().elapsed_ms = qpc_us(qpc_now() - t0 - paused_qpc, freq) / 1000;
+        keep_clicks(&mut writer, clicks.take(), paused_qpc, floor_qpc);
         let now = Instant::now();
         if now < next_due {
             std::thread::sleep((next_due - now).min(Duration::from_millis(20)));
@@ -775,9 +932,14 @@ fn run(at: RECT, ctl: &Ctl) -> Result<Outcome, String> {
     if !have_image {
         return Err(warning.unwrap_or_else(|| "no frame was captured".into()));
     }
+    if pause_start.is_none() {
+        keep_clicks(&mut writer, clicks.take(), paused_qpc, floor_qpc);
+    }
+    drop(clicks);
     let paused_now = pause_start.map_or(0, |p| qpc_now() - p);
     let end_us = qpc_us(qpc_now() - t0 - paused_qpc - paused_now, freq);
-    let rec = writer.finish(end_us).map_err(|e| format!("recording file: {e}"))?;
+    let mut rec = writer.finish(end_us).map_err(|e| format!("recording file: {e}"))?;
+    rec.scale = spec.scale.max(0.5);
     Ok(Outcome { rec, stats, last: cur, warning })
 }
 
@@ -796,6 +958,23 @@ fn reopen(out: &Output, dev: &ID3D11Device) -> Result<Option<IDXGIOutputDuplicat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clicks_land_in_region_pixels_on_the_recording_clock() {
+        let freq = 1_000_000; // QPC ticks are microseconds here
+        let (t0, origin, size) = (5_000_000i64, (100, 50), (200usize, 100usize));
+        let at = |x, y, qpc| RawClick { qpc, x, y, secondary: false };
+        let c = place_click(&at(150, 60, t0 + 2_000_000), origin, size, t0, freq, (0, t0)).unwrap();
+        assert_eq!((c.x, c.y, c.t_us), (50, 10, 2_000_000));
+        // A pause of 0.5 s before it: the recording's clock is behind by that much.
+        let c = place_click(&at(150, 60, t0 + 2_000_000), origin, size, t0, freq, (500_000, t0 + 1_800_000)).unwrap();
+        assert_eq!(c.t_us, 1_500_000);
+        // During that pause (before the resume), and outside the region: dropped.
+        assert!(place_click(&at(150, 60, t0 + 1_700_000), origin, size, t0, freq, (500_000, t0 + 1_800_000)).is_none());
+        assert!(place_click(&at(300, 60, t0 + 2_000_000), origin, size, t0, freq, (0, t0)).is_none(), "right edge is outside");
+        assert!(place_click(&at(99, 60, t0 + 2_000_000), origin, size, t0, freq, (0, t0)).is_none());
+        assert!(place_click(&at(299, 149, t0), origin, size, t0, freq, (0, t0)).is_some(), "last pixel is inside");
+    }
 
     /// A texture as Desktop Duplication delivers it (unrotated), with row padding.
     fn texture(tw: usize, th: usize, pitch: usize) -> Vec<u8> {

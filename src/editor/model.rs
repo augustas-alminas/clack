@@ -57,6 +57,8 @@ pub struct Model {
     /// While playing: (`now` when playback (re)started, position it started from).
     playing: Option<(u64, u64)>,
     pub cursor: bool,
+    /// Click highlights.
+    pub clicks: bool,
     pub format: Format,
     pub gif_fps: u32,
     pub mp4_fps: u32,
@@ -77,6 +79,7 @@ impl Model {
             trim: (0, duration),
             playing: None,
             cursor: true,
+            clicks: true,
             format: Format::Gif,
             gif_fps: 20,
             mp4_fps: 30,

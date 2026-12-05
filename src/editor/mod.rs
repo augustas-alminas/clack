@@ -55,6 +55,7 @@ enum Id {
     Play,
     Next,
     Cursor,
+    Clicks,
     Strip,
     TrimIn,
     TrimOut,
@@ -131,6 +132,8 @@ struct Layout {
     time_at: Pt,
     cursor_label: Rect,
     cursor: Rect,
+    clicks_label: Rect,
+    clicks: Rect,
     track: Rect,
     sep_y: f32,
     gif: Rect,
@@ -427,6 +430,9 @@ impl Editor {
         let cursor = Rect::xywh(w - pad - 40.0 * s, cy - 10.0 * s, 40.0 * s, 20.0 * s).round();
         let lw = g.measure("Cursor", 14.0 * s, W_REGULAR).0;
         let cursor_label = Rect::new(cursor.x0 - 12.0 * s - lw, cy - 12.0 * s, cursor.x1, cy + 12.0 * s);
+        let clicks = Rect::xywh(cursor_label.x0 - 24.0 * s - 40.0 * s, cy - 10.0 * s, 40.0 * s, 20.0 * s).round();
+        let lw = g.measure("Clicks", 14.0 * s, W_REGULAR).0;
+        let clicks_label = Rect::new(clicks.x0 - 12.0 * s - lw, cy - 12.0 * s, clicks.x1, cy + 12.0 * s);
 
         let by = sep_y + bottom_h * 0.5;
         let ch = 32.0 * s;
@@ -451,6 +457,8 @@ impl Editor {
             time_at: Pt::new(next.x1 + 14.0 * s, cy),
             cursor_label,
             cursor,
+            clicks_label,
+            clicks,
             track,
             sep_y,
             gif,
@@ -553,6 +561,7 @@ impl Editor {
             (Id::Play, l.play),
             (Id::Next, l.next),
             (Id::Cursor, l.cursor_label),
+            (Id::Clicks, l.clicks_label),
             (Id::Gif, l.gif),
             (Id::Mp4, l.mp4),
             (Id::Fps, l.fps),
@@ -579,7 +588,8 @@ impl Editor {
         let l = self.layout(g);
         let px = |t: u64| self.x_at(&l, t).round() as i32;
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.model.frame_index(), self.model.cursor, px(self.model.playhead), self.model.playhead / 100_000, self.model.is_playing()).hash(&mut h);
+        (self.model.frame_index(), self.pointer(), px(self.model.playhead), self.model.playhead / 100_000, self.model.is_playing()).hash(&mut h);
+        crate::cursor::anim_key(self.preview.recording(), self.model.playhead, self.pointer()).hash(&mut h);
         (px(self.model.trim.0), px(self.model.trim.1), self.model.format == Format::Gif, self.model.fps(), self.model.size as u8).hash(&mut h);
         (self.hover, self.pressed, self.drag as u8, self.menu.as_ref().map(|m| m.anchor), self.confirm, self.discard_armed).hash(&mut h);
         (self.thumbs.iter().filter(|t| t.is_some()).count(), self.theme.dark, self.size, self.dpi, self.preview.bitmap().is_some()).hash(&mut h);
@@ -593,7 +603,7 @@ impl Editor {
         let playing = self.model.update(now);
         self.take_thumbs(g);
         let idx = self.model.frame_index();
-        if let Err(e) = self.preview.show(g, idx, self.model.cursor) {
+        if let Err(e) = self.preview.show(g, idx, self.model.playhead, self.pointer()) {
             crate::app::report_error(&format!("Couldn't show the recording: {e}"));
         }
         let key = self.content_key(g);
@@ -679,6 +689,8 @@ impl Editor {
         g.text(&tot, tr(l.time_at.x + cw, tw), 14.0 * s, W_REGULAR, t.text3, Align::Left);
         g.text("Cursor", Rect::new(l.cursor_label.x0, l.cursor_label.y0, l.cursor.x0 - 12.0 * s, l.cursor_label.y1), 14.0 * s, W_REGULAR, t.text2, Align::Left);
         fluent::toggle(g, t, l.cursor, if self.model.cursor { 1.0 } else { 0.0 }, self.state(Id::Cursor), s);
+        g.text("Clicks", Rect::new(l.clicks_label.x0, l.clicks_label.y0, l.clicks.x0 - 12.0 * s, l.clicks_label.y1), 14.0 * s, W_REGULAR, t.text2, Align::Left);
+        fluent::toggle(g, t, l.clicks, if self.model.clicks { 1.0 } else { 0.0 }, self.state(Id::Clicks), s);
 
         self.draw_timeline(g, &l);
 
@@ -1012,7 +1024,20 @@ impl Editor {
 
     fn spec(&self) -> Spec {
         let (w, h) = self.model.out_size();
-        Spec { t0: self.model.trim.0, t1: self.model.trim.1, fps: self.model.fps(), w, h, cursor: self.model.cursor, mp4: self.model.format == Format::Mp4 }
+        Spec {
+            t0: self.model.trim.0,
+            t1: self.model.trim.1,
+            fps: self.model.fps(),
+            w,
+            h,
+            cursor: self.model.cursor,
+            clicks: self.model.clicks,
+            mp4: self.model.format == Format::Mp4,
+        }
+    }
+
+    fn pointer(&self) -> crate::cursor::Pointer {
+        crate::cursor::Pointer { cursor: self.model.cursor, clicks: self.model.clicks }
     }
 
     /// After anything that may change the export choices: when they differ from what is made
@@ -1243,6 +1268,7 @@ impl Editor {
             Id::Next => self.model.step(1, now),
             Id::Play => self.model.toggle_play(now),
             Id::Cursor => self.model.cursor = !self.model.cursor,
+            Id::Clicks => self.model.clicks = !self.model.clicks,
             Id::Gif => self.model.format = Format::Gif,
             Id::Mp4 => self.model.format = Format::Mp4,
             Id::Fps | Id::Size => {
@@ -1358,7 +1384,7 @@ impl Editor {
         }
         self.take_thumbs(g);
         let idx = self.model.frame_index();
-        let _ = self.preview.show(g, idx, self.model.cursor);
+        let _ = self.preview.show(g, idx, self.model.playhead, self.pointer());
         g.render_offscreen(w, h, || self.draw(g))
     }
 
@@ -1371,7 +1397,7 @@ impl Editor {
         self.size = (w, h);
         self.interp = interp;
         let idx = self.model.frame_index();
-        self.preview.show(g, idx, self.model.cursor)?;
+        self.preview.show(g, idx, self.model.playhead, self.pointer())?;
         let (dec, up) = (self.preview.decode_us as f64 / 1000.0, self.preview.upload_us as f64 / 1000.0);
         let t = Instant::now();
         unsafe {

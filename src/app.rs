@@ -773,7 +773,7 @@ impl App {
         }
         self.armed_on = None;
         let Some(rec) = &self.recorder else { return };
-        rec.start(Spec { region: rect_i(region), max_fps: fps, codec: Codec::Auto, verify: false });
+        rec.start(Spec { region: rect_i(region), max_fps: fps, codec: Codec::Auto, scale, verify: false });
         if self.recui.is_none() {
             match RecUi::new(&self.gfx, RECBAR_CLASS, RECBORDER_CLASS, self.hinst) {
                 Ok(ui) => self.recui = Some(ui),

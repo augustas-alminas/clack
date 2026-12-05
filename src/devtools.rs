@@ -1023,6 +1023,8 @@ fn synthetic_recording(full: &[u8], bw: u32, mon: &crate::capture::Monitor) -> R
         let cursor = Cursor { x: (bx + 100) as i32, y: 360, visible: true, shape };
         wr.push(k as u64 * 100_000, &f, None, cursor, false).map_err(|e| e.to_string())?;
     }
+    // A click just before the editor scenes' 2.4 s, where the cursor is then.
+    wr.add_click(crate::recfile::Click { t_us: 2_300_000, x: 80 + 24 * 18 + 100, y: 360, secondary: false });
     wr.finish(6_000_000).map_err(|e| e.to_string())
 }
 
@@ -1728,7 +1730,7 @@ fn record_run(
     std::thread::sleep(std::time::Duration::from_millis(300));
     let cpu0 = process_cpu_ms();
     let t = Instant::now();
-    rec.start(Spec { region, max_fps: 30, codec, verify });
+    rec.start(Spec { region, max_fps: 30, codec, scale: 1.0, verify });
     std::thread::sleep(std::time::Duration::from_secs_f64(secs));
     let o = rec.stop()?;
     let wall = ms(t);
@@ -2002,7 +2004,7 @@ fn exclude_check_run(rep: &mut String) -> Result<(), String> {
         pump();
         let rec = Recorder::arm(region);
         std::thread::sleep(std::time::Duration::from_millis(300));
-        rec.start(Spec { region, max_fps: 30, codec: Codec::Auto, verify: false });
+        rec.start(Spec { region, max_fps: 30, codec: Codec::Auto, scale: 1.0, verify: false });
         let t = Instant::now();
         while t.elapsed().as_millis() < 1000 {
             pump();
@@ -2128,7 +2130,7 @@ fn export_bench_run(out: &Path, rep: &mut String, mp4: bool) -> Result<(), Strin
                 ow &= !1;
                 oh &= !1;
             }
-            let spec = Spec { t0: 0, t1: end, fps, w: ow, h: oh, cursor, mp4 };
+            let spec = Spec { t0: 0, t1: end, fps, w: ow, h: oh, cursor, clicks: cursor, mp4 };
             let t = Instant::now();
             let mut first_progress = None;
             let enc = encode_blocking(&rec, spec, &mut |p, _| {
