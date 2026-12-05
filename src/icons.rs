@@ -12,6 +12,7 @@ use crate::util::{Color, Pt};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     Crop,
+    Select,
     Pen,
     Highlighter,
     Arrow,
@@ -52,8 +53,9 @@ pub enum Icon {
     Keyboard,
 }
 
-const ALL: [Icon; 39] = [
+const ALL: [Icon; 40] = [
     Icon::Crop,
+    Icon::Select,
     Icon::Pen,
     Icon::Highlighter,
     Icon::Arrow,
@@ -98,6 +100,7 @@ const ALL: [Icon; 39] = [
 fn def(icon: Icon) -> &'static [(&'static str, bool)] {
     match icon {
         Icon::Crop => &[("M6 2v14a2 2 0 0 0 2 2h14", false), ("M18 22V8a2 2 0 0 0-2-2H2", false)],
+        Icon::Select => &[("M4.5 3.5l6.6 16.2 2.4-6.8 6.8-2.4z", false), ("M13.9 13.9l5.4 5.4", false)],
         Icon::Pen => &[
             ("M16.6 3.9a2.2 2.2 0 0 1 3.1 3.1L7.6 19.1 3 20.6l1.5-4.6z", false),
             ("M14.6 5.9l3.1 3.1", false),

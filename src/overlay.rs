@@ -273,9 +273,82 @@ enum Drag {
     Resize { handle: Handle, start: Pt, orig: Rect },
     Draw,
     Button(Btn),
-    /// Dragging a text annotation: `index` into `annots`, or None for the text being edited.
-    /// `before` is the state to return to on undo (committed text only).
-    MoveText { index: Option<usize>, start: Pt, orig: Pt, moved: bool, before: Vec<Annot> },
+    /// Dragging an annotation: `index` into `annots`, or None for the text being edited.
+    /// `shift` is how far it has been moved so far; `before` is the state to return to on
+    /// undo (committed annotations only).
+    MoveAnnot { index: Option<usize>, start: Pt, shift: Pt, moved: bool, before: Vec<Annot> },
+    /// Select tool: dragging a grip of annotation `index` (its shape was `orig`).
+    Reshape { index: usize, grip: Grip, start: Pt, orig: Shape, moved: bool, before: Vec<Annot> },
+}
+
+/// What a style change gives the selected annotation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Restyle {
+    Color,
+    Size,
+}
+
+/// A point of a selected annotation that reshapes it: the ends of a line or arrow, the
+/// corners and sides of a rectangle, ellipse or pixelated area.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Grip {
+    Start,
+    End,
+    Side(Handle),
+}
+
+/// The grips of an annotation and where they are.
+fn grips(a: &Annot) -> Vec<(Grip, Pt)> {
+    match &a.shape {
+        Shape::Line(p, q) | Shape::Arrow(p, q) => vec![(Grip::Start, *p), (Grip::End, *q)],
+        Shape::Rect(p, q) | Shape::Ellipse(p, q) | Shape::Pixelate(p, q) => {
+            let r = Rect::from_pts(*p, *q);
+            vec![
+                (Grip::Side(Handle::NW), Pt::new(r.x0, r.y0)),
+                (Grip::Side(Handle::N), Pt::new(r.cx(), r.y0)),
+                (Grip::Side(Handle::NE), Pt::new(r.x1, r.y0)),
+                (Grip::Side(Handle::E), Pt::new(r.x1, r.cy())),
+                (Grip::Side(Handle::SE), Pt::new(r.x1, r.y1)),
+                (Grip::Side(Handle::S), Pt::new(r.cx(), r.y1)),
+                (Grip::Side(Handle::SW), Pt::new(r.x0, r.y1)),
+                (Grip::Side(Handle::W), Pt::new(r.x0, r.cy())),
+            ]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `orig` with grip `grip` dragged by `d` (Shift: lines snap to 45° steps).
+fn reshape(orig: &Shape, grip: Grip, d: Pt, shift: bool) -> Shape {
+    let end = |fixed: Pt, moved: Pt| if shift { snap_angle(fixed, moved.add(d)) } else { moved.add(d) };
+    match (orig, grip) {
+        (Shape::Line(a, b), Grip::Start) => Shape::Line(end(*b, *a), *b),
+        (Shape::Line(a, b), Grip::End) => Shape::Line(*a, end(*a, *b)),
+        (Shape::Arrow(a, b), Grip::Start) => Shape::Arrow(end(*b, *a), *b),
+        (Shape::Arrow(a, b), Grip::End) => Shape::Arrow(*a, end(*a, *b)),
+        (Shape::Rect(a, b) | Shape::Ellipse(a, b) | Shape::Pixelate(a, b), Grip::Side(h)) => {
+            let mut r = Rect::from_pts(*a, *b);
+            if matches!(h, Handle::W | Handle::NW | Handle::SW) {
+                r.x0 += d.x;
+            }
+            if matches!(h, Handle::E | Handle::NE | Handle::SE) {
+                r.x1 += d.x;
+            }
+            if matches!(h, Handle::N | Handle::NW | Handle::NE) {
+                r.y0 += d.y;
+            }
+            if matches!(h, Handle::S | Handle::SW | Handle::SE) {
+                r.y1 += d.y;
+            }
+            let (p, q) = (Pt::new(r.x0.min(r.x1), r.y0.min(r.y1)), Pt::new(r.x0.max(r.x1), r.y0.max(r.y1)));
+            match orig {
+                Shape::Rect(..) => Shape::Rect(p, q),
+                Shape::Ellipse(..) => Shape::Ellipse(p, q),
+                _ => Shape::Pixelate(p, q),
+            }
+        }
+        _ => orig.clone(),
+    }
 }
 
 struct TextEdit {
@@ -353,8 +426,11 @@ pub struct Overlay {
     /// Undo / redo: snapshots of `annots` (annotations are few and small).
     history: Vec<Vec<Annot>>,
     future: Vec<Vec<Annot>>,
-    /// Text annotation under the cursor that can be dragged (Text and Move tools).
-    hover_text: Option<usize>,
+    /// Annotation under the cursor that can be dragged (any with the Select tool, texts with
+    /// the Text tool).
+    hover_annot: Option<usize>,
+    /// Annotation selected with the Select tool (index into `annots`).
+    selected: Option<usize>,
     current: Option<Annot>,
     text: Option<TextEdit>,
     hover: Option<Btn>,
@@ -423,7 +499,8 @@ impl Overlay {
             annots: Vec::new(),
             history: Vec::new(),
             future: Vec::new(),
-            hover_text: None,
+            hover_annot: None,
+            selected: None,
             current: None,
             text: None,
             hover: None,
@@ -598,7 +675,8 @@ impl Overlay {
             self.future.clear();
             self.current = None;
             self.text = None;
-            self.hover_text = None;
+            self.hover_annot = None;
+            self.selected = None;
             self.annot_version += 1;
             self.sel = self.sel.and_then(|r| r.intersect(&cap.monitor_at(r.center()).rect)).filter(|r| r.w() >= 2.0 && r.h() >= 2.0);
         }
@@ -655,7 +733,8 @@ impl Overlay {
         self.annots.clear();
         self.history.clear();
         self.future.clear();
-        self.hover_text = None;
+        self.hover_annot = None;
+        self.selected = None;
         self.current = None;
         self.text = None;
         self.hover = None;
@@ -749,7 +828,8 @@ impl Overlay {
         self.annots.clear();
         self.history.clear();
         self.future.clear();
-        self.hover_text = None;
+        self.hover_annot = None;
+        self.selected = None;
         self.current = None;
         self.text = None;
         self.drag = Drag::None;
@@ -911,7 +991,13 @@ impl Overlay {
             seq.push(E::Sep);
             seq.push(E::B(Btn::Close, btn));
         } else {
-            seq.extend(TOOLS.iter().map(|t| E::B(Btn::Tool(*t), btn)));
+            for t in TOOLS {
+                seq.push(E::B(Btn::Tool(t), btn));
+                // Move and Select arrange what is there; the tools after them draw.
+                if t == Tool::Select {
+                    seq.push(E::Sep);
+                }
+            }
             seq.push(E::Sep);
             seq.push(E::B(Btn::Style, btn));
             seq.push(E::Sep);
@@ -1245,7 +1331,8 @@ impl Overlay {
     fn set_cursor(&self, g: &Gfx) {
         let p = self.mouse;
         let id = match &self.drag {
-            Drag::Move { .. } | Drag::MoveText { .. } => IDC_SIZEALL,
+            Drag::Move { .. } | Drag::MoveAnnot { .. } => IDC_SIZEALL,
+            Drag::Reshape { grip, .. } => grip_cursor(*grip),
             Drag::Resize { handle, .. } => handle_cursor(*handle),
             Drag::Button(_) => IDC_HAND,
             Drag::Select { .. } => IDC_CROSS,
@@ -1259,8 +1346,10 @@ impl Overlay {
                     } else {
                         IDC_ARROW
                     }
+                } else if let Some((_, grip)) = self.grip_at(p) {
+                    grip_cursor(grip)
                 } else if self.text.as_ref().is_some_and(|t| t.annot.bounds(g).inflate(4.0 * self.scale()).contains(p))
-                    || (self.hover_text.is_some() && self.text.is_none() && matches!(self.tool, Tool::Text | Tool::Crop))
+                    || (self.hover_annot.is_some() && self.text.is_none() && matches!(self.tool, Tool::Text | Tool::Select))
                 {
                     IDC_SIZEALL
                 } else if let Some(h) = self.handle_at(p) {
@@ -1271,6 +1360,7 @@ impl Overlay {
                     match self.tool {
                         Tool::Crop => IDC_SIZEALL,
                         Tool::Text => IDC_IBEAM,
+                        Tool::Select => IDC_ARROW,
                         _ => IDC_CROSS,
                     }
                 } else {
@@ -1319,13 +1409,17 @@ impl Overlay {
     }
 
     fn cancel_drag(&mut self) {
-        // A cancelled text drag puts the text back.
-        if let Drag::MoveText { index, orig, moved: true, before, .. } = std::mem::replace(&mut self.drag, Drag::None) {
+        // A cancelled annotation drag puts the annotation back.
+        let drag = std::mem::replace(&mut self.drag, Drag::None);
+        if let Drag::Reshape { moved: true, before, .. } = drag {
+            self.annots = before;
+            self.annot_version += 1;
+        } else if let Drag::MoveAnnot { index, shift, moved: true, before, .. } = drag {
             match index {
                 Some(_) => self.annots = before,
                 None => {
                     if let Some(t) = &mut self.text {
-                        t.annot.set_text_pos(orig);
+                        t.annot.translate(shift.scale(-1.0));
                     }
                 }
             }
@@ -1410,24 +1504,41 @@ impl Overlay {
                     a.invalidate();
                 }
             }
-            Drag::MoveText { index, start, orig, moved, .. } => {
+            Drag::Reshape { index, grip, start, orig, moved, .. } => {
+                if !*moved && start.dist(p) >= 2.0 {
+                    *moved = true;
+                }
+                if *moved {
+                    let d = Pt::new((p.x - start.x).round(), (p.y - start.y).round());
+                    let shape = reshape(orig, *grip, d, shift);
+                    if let Some(a) = self.annots.get_mut(*index) {
+                        a.shape = shape;
+                        a.invalidate();
+                    }
+                    self.annot_version += 1;
+                }
+            }
+            Drag::MoveAnnot { index, start, shift, moved, .. } => {
                 if !*moved && start.dist(p) >= 3.0 {
                     *moved = true;
                 }
                 if *moved {
-                    let to = Pt::new((orig.x + p.x - start.x).round(), (orig.y + p.y - start.y).round());
-                    let index = *index;
-                    self.move_text(g, index, to);
+                    let want = Pt::new((p.x - start.x).round(), (p.y - start.y).round());
+                    let (index, done) = (*index, *shift);
+                    let done = self.move_annot(g, index, done, want);
+                    if let Drag::MoveAnnot { shift, .. } = &mut self.drag {
+                        *shift = done;
+                    }
                 }
             }
             Drag::Button(_) | Drag::None => {
-                let ht = if matches!(self.drag, Drag::None) && matches!(self.tool, Tool::Text | Tool::Crop) && self.text.is_none() {
-                    self.text_at(g, p)
+                let ht = if matches!(self.drag, Drag::None) && self.text.is_none() && self.sel.is_some_and(|r| r.contains(p)) {
+                    self.grab_at(g, p)
                 } else {
                     None
                 };
-                if ht != self.hover_text {
-                    self.hover_text = ht;
+                if ht != self.hover_annot {
+                    self.hover_annot = ht;
                     self.annot_version += 1;
                 }
                 let h = self.button_at(g, p);
@@ -1471,9 +1582,8 @@ impl Overlay {
         }
         if self.text.is_some() {
             let s = self.scale();
-            let hit = self.text.as_ref().filter(|t| t.annot.bounds(g).inflate(4.0 * s).contains(p)).and_then(|t| t.annot.text_pos());
-            if let Some(orig) = hit {
-                self.drag = Drag::MoveText { index: None, start: p, orig, moved: false, before: Vec::new() };
+            if self.text.as_ref().is_some_and(|t| t.annot.bounds(g).inflate(4.0 * s).contains(p)) {
+                self.drag = Drag::MoveAnnot { index: None, start: p, shift: Pt::default(), moved: false, before: Vec::new() };
                 self.capture_mouse();
                 return Action::None;
             }
@@ -1485,6 +1595,14 @@ impl Overlay {
             self.invalidate();
             return Action::None;
         };
+        // The selected annotation's grips come before the area's handles under them.
+        if let Some((index, grip)) = self.grip_at(p) {
+            let orig = self.annots[index].shape.clone();
+            self.drag = Drag::Reshape { index, grip, start: p, orig, moved: false, before: self.annots.clone() };
+            self.capture_mouse();
+            self.invalidate();
+            return Action::None;
+        }
         if let Some(h) = self.handle_at(p) {
             self.drag = Drag::Resize { handle: h, start: p, orig: sel };
             self.capture_mouse();
@@ -1492,6 +1610,7 @@ impl Overlay {
             return Action::None;
         }
         if !sel.contains(p) {
+            self.selected = None;
             self.drag = Drag::Select { start: p, moved: false };
             self.capture_mouse();
             self.invalidate();
@@ -1507,14 +1626,26 @@ impl Overlay {
             self.invalidate();
             return Action::None;
         }
-        if matches!(self.tool, Tool::Text | Tool::Crop) {
-            if let Some(i) = self.text_at(g, p) {
-                let orig = self.annots[i].text_pos().unwrap_or(p);
-                self.drag = Drag::MoveText { index: Some(i), start: p, orig, moved: false, before: self.annots.clone() };
-                self.capture_mouse();
-                self.invalidate();
-                return Action::None;
+        if let Some(i) = self.grab_at(g, p) {
+            if self.tool == Tool::Select {
+                self.select(i);
+                // A double-click on a text types in it again.
+                if dbl && matches!(self.annots[i].shape, Shape::Text { .. }) {
+                    self.edit_text(i);
+                    self.invalidate();
+                    return Action::None;
+                }
             }
+            self.drag = Drag::MoveAnnot { index: Some(i), start: p, shift: Pt::default(), moved: false, before: self.annots.clone() };
+            self.capture_mouse();
+            self.invalidate();
+            return Action::None;
+        }
+        if self.tool == Tool::Select {
+            // A click on nothing deselects.
+            self.selected = None;
+            self.invalidate();
+            return Action::None;
         }
         let color = self.color();
         let w = self.stroke_width();
@@ -1600,7 +1731,18 @@ impl Overlay {
                     action = self.activate(g, b);
                 }
             }
-            Drag::MoveText { index, moved, before, .. } => match (index, moved) {
+            Drag::Reshape { index, moved: true, before, .. } => {
+                // Squashed to nothing (an arrow with no length, a box with no width): put it
+                // back as it was rather than keep an invisible annotation.
+                if self.annots.get(index).is_some_and(|a| a.is_meaningful()) {
+                    self.history.push(before);
+                    self.future.clear();
+                } else {
+                    self.annots = before;
+                }
+                self.annot_version += 1;
+            }
+            Drag::MoveAnnot { index, moved, before, .. } => match (index, moved) {
                 (Some(_), true) => {
                     self.history.push(before);
                     self.future.clear();
@@ -1651,6 +1793,7 @@ impl Overlay {
         let new = if delta > 0 { (self.size + 1).min(2) } else { self.size.saturating_sub(1) };
         if new != self.size {
             self.size = new;
+            self.restyle_selected(Restyle::Size);
             if let Some(t) = &mut self.text {
                 if let Shape::Text { size, .. } = &mut t.annot.shape {
                     *size = theme::TEXT_SIZES[new] * crate_scale(self.cap.as_ref(), self.sel);
@@ -1667,6 +1810,7 @@ impl Overlay {
             Btn::Tool(t) => {
                 self.commit_text();
                 self.tool = t;
+                self.selected = None;
                 self.popover = false;
             }
             Btn::Style => self.popover = !self.popover,
@@ -1675,10 +1819,12 @@ impl Overlay {
                 if let Some(t) = &mut self.text {
                     t.annot.color = theme::palette(i);
                 }
+                self.restyle_selected(Restyle::Color);
             }
             Btn::Size(i) => {
                 self.size = i;
                 self.popover = false;
+                self.restyle_selected(Restyle::Size);
             }
             Btn::Undo => self.undo(),
             Btn::Redo => self.redo(),
@@ -1717,6 +1863,11 @@ impl Overlay {
         if self.text.is_some() {
             return self.on_text_key(g, vk, ctrl, shift);
         }
+        // While the mouse drags something, keys other than Esc wait: undo, Select all or a
+        // restyle would change what the drag holds on to.
+        if !matches!(self.drag, Drag::None) && vk != VK_ESCAPE {
+            return (true, Action::None);
+        }
 
         let key = vk.0 as u32;
         if self.keys.snip_record.is_some_and(|k| k.matches(key, ctrl, shift, alt)) {
@@ -1749,10 +1900,13 @@ impl Overlay {
                 } else if !matches!(self.drag, Drag::None) {
                     self.release_mouse();
                     self.cancel_drag();
+                } else if self.selected.is_some() {
+                    self.selected = None;
                 } else {
                     self.start_close_now();
                 }
             }
+            VK_DELETE | VK_BACK if self.selected.is_some() && matches!(self.drag, Drag::None) => self.delete_selected(),
             VK_RETURN => return (true, self.export(g, true)),
             _ if ctrl && vk == VK_C => return (true, self.export(g, true)),
             _ if ctrl && vk == VK_S => return (true, self.export(g, false)),
@@ -1795,15 +1949,23 @@ impl Overlay {
                     }
                 }
             }
-            VK_OEM_4 => self.size = self.size.saturating_sub(1),
-            VK_OEM_6 => self.size = (self.size + 1).min(2),
+            VK_OEM_4 => {
+                self.size = self.size.saturating_sub(1);
+                self.restyle_selected(Restyle::Size);
+            }
+            VK_OEM_6 => {
+                self.size = (self.size + 1).min(2);
+                self.restyle_selected(Restyle::Size);
+            }
             _ if !ctrl && !alt && (0x31..0x31 + theme::PALETTE.len() as u16).contains(&vk.0) => {
                 self.color = (vk.0 - 0x31) as usize;
+                self.restyle_selected(Restyle::Color);
             }
             _ => {
                 let bound = TOOLS.iter().zip(self.keys.tools).find(|(_, k)| k.is_some_and(|k| k.matches(key, ctrl, shift, alt)));
                 let Some((t, _)) = bound else { return (false, Action::None) };
                 self.tool = *t;
+                self.selected = None;
                 self.popover = false;
             }
         }
@@ -1819,27 +1981,115 @@ impl Overlay {
         self.annots.iter().rposition(|a| matches!(a.shape, Shape::Text { .. }) && a.bounds(g).inflate(pad).contains(p))
     }
 
-    /// Moves a text annotation (`None` = the one being edited), keeping its centre inside
-    /// the selection.
-    fn move_text(&mut self, g: &Gfx, index: Option<usize>, to: Pt) {
+    /// The annotation the current tool can drag at `p`, topmost first: any with the Select
+    /// tool, only texts with the Text tool.
+    fn grab_at(&self, g: &Gfx, p: Pt) -> Option<usize> {
+        match self.tool {
+            Tool::Text => self.text_at(g, p),
+            Tool::Select => {
+                let tol = 5.0 * self.scale();
+                self.annots.iter().rposition(|a| a.hit(g, p, tol))
+            }
+            _ => None,
+        }
+    }
+
+    /// The selected annotation's grip at `p` (Select tool only). Grips outside the area are
+    /// not drawn, so they can't be grabbed either.
+    fn grip_at(&self, p: Pt) -> Option<(usize, Grip)> {
+        let i = self.selected.filter(|_| self.tool == Tool::Select && self.text.is_none())?;
+        let area = self.sel?.inflate(1.0);
+        let reach = 7.0 * self.scale();
+        let a = self.annots.get(i)?;
+        grips(a)
+            .into_iter()
+            .filter(|(_, q)| area.contains(*q) && q.dist(p) <= reach)
+            .min_by(|x, y| x.1.dist(p).total_cmp(&y.1.dist(p)))
+            .map(|(g, _)| (i, g))
+    }
+
+    /// Selects annotation `i`; the style button then shows (and edits) its colour and size.
+    fn select(&mut self, i: usize) {
+        let Some(a) = self.annots.get(i) else { return };
+        self.selected = Some(i);
+        if let Some(c) = (0..theme::PALETTE.len()).find(|&k| theme::palette(k) == a.color) {
+            self.color = c;
+        }
+        let value = match &a.shape {
+            Shape::Text { size, .. } => *size,
+            Shape::Counter { r, .. } => *r,
+            Shape::Pixelate(..) => return,
+            _ => a.width,
+        };
+        self.size = (0..3).min_by(|&x, &y| (self.size_value(&a.shape, x) - value).abs().total_cmp(&(self.size_value(&a.shape, y) - value).abs())).unwrap_or(self.size);
+    }
+
+    /// What size `k` means for a shape: its text size, circle radius or line width.
+    fn size_value(&self, shape: &Shape, k: usize) -> f32 {
+        let s = self.scale();
+        let w = (theme::STROKES[k] * s).round().max(1.0);
+        match shape {
+            Shape::Text { .. } => theme::TEXT_SIZES[k] * crate_scale(self.cap.as_ref(), self.sel),
+            Shape::Counter { .. } => theme::COUNTER_R[k] * s,
+            Shape::Highlighter(_) => (w * 3.6).max(12.0 * s),
+            _ => w,
+        }
+    }
+
+    /// Gives the selected annotation the current colour or size, whichever `part` says (one
+    /// undo step, if that changes it). Not during a drag.
+    fn restyle_selected(&mut self, part: Restyle) {
+        let Some(i) = self.selected.filter(|_| matches!(self.drag, Drag::None)) else { return };
+        let Some(a) = self.annots.get(i) else { return };
+        let mut n = a.clone();
+        match (part, &mut n.shape) {
+            (_, Shape::Pixelate(..)) => return,
+            (Restyle::Color, _) => n.color = self.color(),
+            (Restyle::Size, Shape::Text { size, .. }) => *size = self.size_value(&a.shape, self.size),
+            (Restyle::Size, Shape::Counter { r, .. }) => *r = self.size_value(&a.shape, self.size),
+            (Restyle::Size, _) => n.width = self.size_value(&a.shape, self.size),
+        }
+        if n.summary() == a.summary() {
+            return;
+        }
+        self.history.push(self.annots.clone());
+        self.future.clear();
+        self.annots[i] = n;
+        self.annot_version += 1;
+    }
+
+    /// Removes the selected annotation (one undo step).
+    fn delete_selected(&mut self) {
+        let Some(i) = self.selected.take() else { return };
+        if i < self.annots.len() {
+            self.history.push(self.annots.clone());
+            self.future.clear();
+            self.annots.remove(i);
+            self.hover_annot = None;
+            self.annot_version += 1;
+        }
+    }
+
+    /// Moves an annotation (`None` = the text being edited) that has been moved by `done`
+    /// so far to `want` from where it started, keeping its centre inside the selection.
+    /// Returns how far it has been moved now.
+    fn move_annot(&mut self, g: &Gfx, index: Option<usize>, done: Pt, want: Pt) -> Pt {
         let sel = self.sel;
         let a = match index {
             Some(i) => self.annots.get_mut(i),
             None => self.text.as_mut().map(|t| &mut t.annot),
         };
-        let Some(a) = a else { return };
-        let Some(from) = a.text_pos() else { return };
-        let b = a.bounds(g);
-        let mut to = to;
+        let Some(a) = a else { return done };
+        let mut want = want;
         if let Some(r) = sel {
-            let (hw, hh) = (b.w() * 0.5, b.h() * 0.5);
-            let off = Pt::new(b.x0 - from.x, b.y0 - from.y);
-            let c = Pt::new((to.x + off.x + hw).clamp(r.x0, r.x1), (to.y + off.y + hh).clamp(r.y0, r.y1));
-            to = Pt::new((c.x - hw - off.x).round(), (c.y - hh - off.y).round());
+            let c0 = a.bounds(g).center().sub(done);
+            let c = Pt::new((c0.x + want.x).clamp(r.x0, r.x1), (c0.y + want.y).clamp(r.y0, r.y1));
+            want = Pt::new((c.x - c0.x).round(), (c.y - c0.y).round());
         }
-        a.set_text_pos(to);
+        a.translate(want.sub(done));
         self.annot_version += 1;
         self.invalidate();
+        want
     }
 
     fn start_text(&mut self, g: &Gfx, p: Pt) {
@@ -1865,7 +2115,8 @@ impl Overlay {
         let before = self.annots.clone();
         let annot = self.annots.remove(i);
         let orig = annot.summary();
-        self.hover_text = None;
+        self.hover_annot = None;
+        self.selected = None;
         self.open_text(annot, Some((before, orig)));
     }
 
@@ -2006,7 +2257,8 @@ impl Overlay {
     fn undo(&mut self) {
         if let Some(prev) = self.history.pop() {
             self.future.push(std::mem::replace(&mut self.annots, prev));
-            self.hover_text = None;
+            self.hover_annot = None;
+            self.selected = None;
         }
         self.annot_version += 1;
     }
@@ -2014,7 +2266,8 @@ impl Overlay {
     fn redo(&mut self) {
         if let Some(next) = self.future.pop() {
             self.history.push(std::mem::replace(&mut self.annots, next));
-            self.hover_text = None;
+            self.hover_annot = None;
+            self.selected = None;
         }
         self.annot_version += 1;
     }
@@ -2182,7 +2435,7 @@ impl Overlay {
             }
             let current = self.current.as_ref().map(|a| a.summary());
             let text = self.text.as_ref().map(|t| (t.text().to_string(), t.caret, self.caret_on, t.annot.summary()));
-            v.push((r, hash((3u8, self.annot_version, current, text))));
+            v.push((r, hash((3u8, self.annot_version, current, text, self.selected))));
         }
         if self.loupe_visible() {
             if let Some(lr) = self.loupe_bounds() {
@@ -2339,14 +2592,18 @@ impl Overlay {
             if let Some(t) = &self.text {
                 self.draw_text_edit(g, t, s);
             }
-            // Outline on a text that can be dragged (hovered, or being dragged).
+            // Outline on an annotation that can be dragged (hovered, or being dragged); the
+            // selected one shows its frame and grips instead.
             let outline = match &self.drag {
-                Drag::MoveText { index: Some(i), .. } => Some(*i),
-                Drag::None if self.text.is_none() && matches!(self.tool, Tool::Text | Tool::Crop) => self.hover_text,
+                Drag::MoveAnnot { index: Some(i), .. } => Some(*i),
+                Drag::None if self.text.is_none() && matches!(self.tool, Tool::Text | Tool::Select) => self.hover_annot,
                 _ => None,
             };
-            if let Some(a) = outline.and_then(|i| self.annots.get(i)) {
+            if let Some(a) = outline.filter(|i| Some(*i) != self.selected).and_then(|i| self.annots.get(i)) {
                 g.stroke_rect_dashed(a.bounds(g).inflate(4.0 * s), 1.0, Color::hexa(0xFFFFFF, 0.6));
+            }
+            if let Some(a) = self.selected.filter(|_| self.text.is_none()).and_then(|i| self.annots.get(i)) {
+                self.draw_selected(g, a, s);
             }
             g.pop_clip();
 
@@ -2382,6 +2639,27 @@ impl Overlay {
         }
         if close_t.is_some() {
             g.pop_layer();
+        }
+    }
+
+    /// The selected annotation: its frame (the box of a rectangle, ellipse or pixelated area,
+    /// the bounds of a stroke, text or step number; none for a line) and its grips.
+    fn draw_selected(&self, g: &Gfx, a: &Annot, s: f32) {
+        let frame = match &a.shape {
+            Shape::Line(..) | Shape::Arrow(..) => None,
+            Shape::Rect(p, q) | Shape::Ellipse(p, q) | Shape::Pixelate(p, q) => Some(Rect::from_pts(*p, *q)),
+            _ => Some(a.bounds(g).inflate(4.0 * s)),
+        };
+        if let Some(r) = frame {
+            g.stroke_rect(r.inflate(0.5), 1.0, Color::hexa(0, 0.35));
+            g.stroke_rect_dashed(r, 1.0, ACCENT);
+        }
+        let k = (4.0 * s).round();
+        for (_, q) in grips(a) {
+            let sq = Rect::new(q.x - k, q.y - k, q.x + k, q.y + k);
+            g.fill_rect(sq.inflate(1.0), Color::hexa(0, 0.35));
+            g.fill_rect(sq, ACCENT);
+            g.fill_rect(sq.inflate(-1.5 * s), Color::hex(0xFFFFFF));
         }
     }
 
@@ -2832,6 +3110,13 @@ fn tooltip_fixed(b: Btn) -> (&'static str, &'static str) {
     }
 }
 
+fn grip_cursor(g: Grip) -> PCWSTR {
+    match g {
+        Grip::Side(h) => handle_cursor(h),
+        _ => IDC_SIZEALL,
+    }
+}
+
 fn handle_cursor(h: Handle) -> PCWSTR {
     match h {
         Handle::N | Handle::S => IDC_SIZENS,
@@ -2991,7 +3276,17 @@ impl Overlay {
 
     /// Bounds of the committed text annotations.
     pub fn dev_text_bounds(&self, g: &Gfx) -> Vec<Rect> {
-        self.annots.iter().filter(|a| a.text_pos().is_some()).map(|a| a.bounds(g)).collect()
+        self.annots.iter().filter(|a| matches!(a.shape, Shape::Text { .. })).map(|a| a.bounds(g)).collect()
+    }
+
+    /// Bounds of every annotation.
+    pub fn dev_annot_bounds(&self, g: &Gfx) -> Vec<Rect> {
+        self.annots.iter().map(|a| a.bounds(g)).collect()
+    }
+
+    /// What each annotation looks like (shape, colour, size), as fingerprints.
+    pub fn dev_annot_looks(&self) -> Vec<u64> {
+        self.annots.iter().map(|a| a.summary()).collect()
     }
 
     /// A toolbar button's rectangle.
@@ -3053,4 +3348,62 @@ impl Overlay {
 #[cfg(feature = "devtools")]
 unsafe extern "system" fn dev_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     DefWindowProcW(hwnd, msg, wp, lp)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pts(s: &Shape) -> (Pt, Pt) {
+        match s {
+            Shape::Line(a, b) | Shape::Arrow(a, b) | Shape::Rect(a, b) | Shape::Ellipse(a, b) | Shape::Pixelate(a, b) => (*a, *b),
+            _ => panic!("not a two-point shape"),
+        }
+    }
+
+    #[test]
+    fn line_and_arrow_grips_move_one_end() {
+        let arrow = Shape::Arrow(Pt::new(10.0, 10.0), Pt::new(50.0, 10.0));
+        let a = Annot::new(arrow.clone(), Color::hex(0xFF0000), 4.0);
+        let g = grips(&a);
+        assert_eq!(g, vec![(Grip::Start, Pt::new(10.0, 10.0)), (Grip::End, Pt::new(50.0, 10.0))]);
+        let moved = reshape(&arrow, Grip::End, Pt::new(5.0, 7.0), false);
+        assert_eq!(pts(&moved), (Pt::new(10.0, 10.0), Pt::new(55.0, 17.0)));
+        assert!(matches!(moved, Shape::Arrow(..)), "stays an arrow");
+        let start = reshape(&Shape::Line(Pt::new(0.0, 0.0), Pt::new(10.0, 0.0)), Grip::Start, Pt::new(-3.0, 0.0), false);
+        assert_eq!(pts(&start), (Pt::new(-3.0, 0.0), Pt::new(10.0, 0.0)));
+        // Shift snaps the moved end to 45° steps around the other one.
+        let snapped = reshape(&arrow, Grip::End, Pt::new(0.0, 3.0), true);
+        let (_, b) = pts(&snapped);
+        assert!((b.y - 10.0).abs() < 1e-3, "a nearly flat drag snaps flat: {b:?}");
+    }
+
+    #[test]
+    fn box_grips_move_their_sides_and_flip_cleanly() {
+        let rect = Shape::Rect(Pt::new(40.0, 30.0), Pt::new(10.0, 10.0)); // drawn up-left
+        let g = grips(&Annot::new(rect.clone(), Color::hex(0), 2.0));
+        assert_eq!(g.len(), 8);
+        assert_eq!(g[0], (Grip::Side(Handle::NW), Pt::new(10.0, 10.0)));
+        assert_eq!(g[4], (Grip::Side(Handle::SE), Pt::new(40.0, 30.0)));
+        let se = reshape(&rect, Grip::Side(Handle::SE), Pt::new(5.0, 6.0), false);
+        assert_eq!(pts(&se), (Pt::new(10.0, 10.0), Pt::new(45.0, 36.0)));
+        let n = reshape(&rect, Grip::Side(Handle::N), Pt::new(99.0, -4.0), false);
+        assert_eq!(pts(&n), (Pt::new(10.0, 6.0), Pt::new(40.0, 30.0)), "a side grip moves one side only");
+        // Dragged past the opposite side: the box flips and stays normalized.
+        let flipped = reshape(&Shape::Ellipse(Pt::new(10.0, 10.0), Pt::new(40.0, 30.0)), Grip::Side(Handle::E), Pt::new(-50.0, 0.0), false);
+        assert!(matches!(flipped, Shape::Ellipse(..)));
+        assert_eq!(pts(&flipped), (Pt::new(-10.0, 10.0), Pt::new(10.0, 30.0)));
+    }
+
+    #[test]
+    fn strokes_text_and_steps_have_no_grips() {
+        for shape in [
+            Shape::Pen(vec![Pt::new(0.0, 0.0), Pt::new(5.0, 5.0)]),
+            Shape::Counter { center: Pt::new(5.0, 5.0), n: 1, r: 10.0 },
+            Shape::Text { pos: Pt::new(0.0, 0.0), text: "x".into(), size: 16.0 },
+        ] {
+            let a = Annot::new(shape.clone(), Color::hex(0), 2.0);
+            assert!(grips(&a).is_empty());
+            assert_eq!(format!("{:?}", reshape(&shape, Grip::End, Pt::new(3.0, 3.0), false)), format!("{shape:?}"), "unchanged");
+        }
+    }
 }

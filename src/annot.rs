@@ -14,6 +14,8 @@ use crate::util::{Color, Pt, Rect};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tool {
     Crop,
+    /// Select an annotation to move, reshape, restyle, delete or (text) edit it.
+    Select,
     Pen,
     Highlighter,
     Arrow,
@@ -25,8 +27,9 @@ pub enum Tool {
     Pixelate,
 }
 
-pub const TOOLS: [Tool; 10] = [
+pub const TOOLS: [Tool; 11] = [
     Tool::Crop,
+    Tool::Select,
     Tool::Pen,
     Tool::Highlighter,
     Tool::Arrow,
@@ -42,6 +45,7 @@ impl Tool {
     pub fn id(self) -> &'static str {
         match self {
             Tool::Crop => "crop",
+            Tool::Select => "select",
             Tool::Pen => "pen",
             Tool::Highlighter => "highlighter",
             Tool::Arrow => "arrow",
@@ -59,6 +63,7 @@ impl Tool {
     pub fn label(self) -> &'static str {
         match self {
             Tool::Crop => "Move / resize area",
+            Tool::Select => "Select annotation",
             Tool::Pen => "Pen",
             Tool::Highlighter => "Highlighter",
             Tool::Arrow => "Arrow",
@@ -73,6 +78,7 @@ impl Tool {
     pub fn key(self) -> char {
         match self {
             Tool::Crop => 'V',
+            Tool::Select => 'S',
             Tool::Pen => 'P',
             Tool::Highlighter => 'H',
             Tool::Arrow => 'A',
@@ -87,6 +93,7 @@ impl Tool {
     pub fn icon(self) -> Icon {
         match self {
             Tool::Crop => Icon::Crop,
+            Tool::Select => Icon::Select,
             Tool::Pen => Icon::Pen,
             Tool::Highlighter => Icon::Highlighter,
             Tool::Arrow => Icon::Arrow,
@@ -144,18 +151,65 @@ impl Annot {
         *self.layout.borrow_mut() = None;
     }
 
-    /// Top-left of a text annotation.
-    pub fn text_pos(&self) -> Option<Pt> {
-        match &self.shape {
-            Shape::Text { pos, .. } => Some(*pos),
-            _ => None,
+    /// Moves the annotation by `d` (a text keeps its layout: it doesn't depend on the position).
+    pub fn translate(&mut self, d: Pt) {
+        match &mut self.shape {
+            Shape::Pen(pts) | Shape::Highlighter(pts) => pts.iter_mut().for_each(|p| *p = p.add(d)),
+            Shape::Line(a, b) | Shape::Arrow(a, b) | Shape::Rect(a, b) | Shape::Ellipse(a, b) | Shape::Pixelate(a, b) => {
+                *a = a.add(d);
+                *b = b.add(d);
+            }
+            Shape::Text { pos, .. } => *pos = pos.add(d),
+            Shape::Counter { center, .. } => *center = center.add(d),
         }
+        *self.geom.borrow_mut() = None;
     }
 
-    /// Moves a text annotation (its layout doesn't depend on the position).
-    pub fn set_text_pos(&mut self, p: Pt) {
-        if let Shape::Text { pos, .. } = &mut self.shape {
-            *pos = p;
+    /// Whether `p` is on the annotation, give or take `tol` pixels: on the drawn line of
+    /// lines, arrows, strokes and outlines (not inside an empty rectangle or ellipse), inside
+    /// texts, step numbers and pixelated areas.
+    pub fn hit(&self, g: &Gfx, p: Pt, tol: f32) -> bool {
+        if !self.bounds(g).inflate(tol).contains(p) {
+            return false;
+        }
+        let near = tol + self.width * 0.5;
+        match &self.shape {
+            Shape::Text { .. } => true,
+            Shape::Counter { center, r, .. } => center.dist(p) <= r + tol,
+            Shape::Pixelate(a, b) => Rect::from_pts(*a, *b).inflate(tol).contains(p),
+            Shape::Pen(pts) | Shape::Highlighter(pts) => match pts.as_slice() {
+                [only] => only.dist(p) <= near,
+                pts => pts.windows(2).any(|s| seg_dist(p, s[0], s[1]) <= near),
+            },
+            Shape::Line(a, b) => seg_dist(p, *a, *b) <= near,
+            Shape::Arrow(a, b) => {
+                // The head is wider than the shaft: a circle around the tip stands in for it.
+                let head = arrow_head(self.width, a.dist(*b));
+                seg_dist(p, *a, *b) <= near || b.dist(p) <= head * 0.7 + tol
+            }
+            Shape::Rect(a, b) => {
+                let r = Rect::from_pts(*a, *b);
+                let (dx, dy) = ((r.x0 - p.x).max(p.x - r.x1), (r.y0 - p.y).max(p.y - r.y1));
+                // Outside: distance to the rectangle; inside: to the nearest side.
+                let d = if dx > 0.0 || dy > 0.0 { Pt::new(dx.max(0.0), dy.max(0.0)).len() } else { (-dx).min(-dy) };
+                d <= near
+            }
+            Shape::Ellipse(a, b) => {
+                let r = Rect::from_pts(*a, *b);
+                let (rx, ry) = (r.w() * 0.5, r.h() * 0.5);
+                let c = r.center();
+                if rx < 1.0 || ry < 1.0 {
+                    return seg_dist(p, *a, *b) <= near;
+                }
+                let q = p.sub(c);
+                let k = ((q.x / rx).powi(2) + (q.y / ry).powi(2)).sqrt();
+                if k < 1e-6 {
+                    return rx.min(ry) <= near;
+                }
+                // Distance to the outline along the ray from the centre (close enough for a
+                // hit test).
+                q.len() * (1.0 - 1.0 / k).abs() <= near
+            }
         }
     }
 
@@ -218,7 +272,7 @@ impl Annot {
         self.layout.borrow().clone()
     }
 
-    /// Bounding box (used for hit-testing text).
+    /// Bounding box (hit tests start here; the Select tool outlines it).
     pub fn bounds(&self, g: &Gfx) -> Rect {
         match &self.shape {
             Shape::Text { pos, size, .. } => {
@@ -233,9 +287,9 @@ impl Annot {
                 }
                 r.inflate(self.width)
             }
-            Shape::Line(a, b) | Shape::Arrow(a, b) | Shape::Rect(a, b) | Shape::Ellipse(a, b) | Shape::Pixelate(a, b) => {
-                Rect::from_pts(*a, *b).inflate(self.width)
-            }
+            // The head's wings reach out further than the line.
+            Shape::Arrow(a, b) => Rect::from_pts(*a, *b).inflate(self.width.max(arrow_head(self.width, a.dist(*b)) * 0.58 + 1.0)),
+            Shape::Line(a, b) | Shape::Rect(a, b) | Shape::Ellipse(a, b) | Shape::Pixelate(a, b) => Rect::from_pts(*a, *b).inflate(self.width),
         }
     }
 
@@ -321,6 +375,17 @@ impl Annot {
     }
 }
 
+/// Distance from `p` to the segment `a`–`b`.
+fn seg_dist(p: Pt, a: Pt, b: Pt) -> f32 {
+    let ab = b.sub(a);
+    let len2 = ab.x * ab.x + ab.y * ab.y;
+    if len2 < 1e-6 {
+        return p.dist(a);
+    }
+    let t = (((p.x - a.x) * ab.x + (p.y - a.y) * ab.y) / len2).clamp(0.0, 1.0);
+    p.dist(a.add(ab.scale(t)))
+}
+
 /// Smooth freehand path: quadratic Béziers through segment midpoints.
 fn smooth_path(g: &Gfx, pts: &[Pt]) -> Option<ID2D1Geometry> {
     g.path(|s| unsafe {
@@ -339,6 +404,12 @@ fn smooth_path(g: &Gfx, pts: &[Pt]) -> Option<ID2D1Geometry> {
     .ok()
 }
 
+/// Length of an arrow's head (line width `w`, arrow length `len`); its wings reach 0.58 of it
+/// to each side.
+fn arrow_head(w: f32, len: f32) -> f32 {
+    (w * 3.4 + 9.0).min(len * 0.6)
+}
+
 /// Tapered arrow with swept-back head, as a single filled outline.
 fn arrow_geom(g: &Gfx, a: Pt, b: Pt, w: f32) -> Option<ID2D1Geometry> {
     let len = a.dist(b);
@@ -347,10 +418,7 @@ fn arrow_geom(g: &Gfx, a: Pt, b: Pt, w: f32) -> Option<ID2D1Geometry> {
     }
     let dir = b.sub(a).scale(1.0 / len);
     let perp = Pt::new(-dir.y, dir.x);
-    let mut head = w * 3.4 + 9.0;
-    if head > len * 0.6 {
-        head = len * 0.6;
-    }
+    let head = arrow_head(w, len);
     let hw = head * 0.58;
     let base = b.sub(dir.scale(head * 0.78));
     let wing = b.sub(dir.scale(head));

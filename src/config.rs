@@ -29,6 +29,7 @@ pub struct Config {
     pub snip_record_key: String,
     /// Tool keys inside the overlay. Empty = off.
     pub move_key: String,
+    pub select_key: String,
     pub pen_key: String,
     pub highlighter_key: String,
     pub arrow_key: String,
@@ -66,6 +67,7 @@ impl Default for Config {
             mode_key: "Tab".into(),
             snip_record_key: "Ctrl+R".into(),
             move_key: Tool::Crop.key().to_string(),
+            select_key: Tool::Select.key().to_string(),
             pen_key: Tool::Pen.key().to_string(),
             highlighter_key: Tool::Highlighter.key().to_string(),
             arrow_key: Tool::Arrow.key().to_string(),
@@ -113,6 +115,7 @@ snip_record_key = "Ctrl+R"
 
 # Tool keys inside the overlay. Leave empty to turn one off.
 move_key = "V"
+select_key = "S"
 pen_key = "P"
 highlighter_key = "H"
 arrow_key = "A"
@@ -184,16 +187,45 @@ impl Config {
             let _ = std::fs::write(&path, TEMPLATE);
         }
         match std::fs::read_to_string(&path) {
-            Ok(text) => match toml::from_str::<Config>(&text) {
-                Ok(mut c) => {
-                    c.dim = c.dim.clamp(0.0, 0.95);
-                    c.toast_seconds = c.toast_seconds.clamp(0.4, 30.0);
-                    (c, None)
-                }
-                Err(e) => (Config::default(), Some(format!("config.toml: {}", e.message()))),
+            Ok(text) => match Config::parse(&text) {
+                Ok(c) => (c, None),
+                Err(e) => (Config::default(), Some(format!("config.toml: {e}"))),
             },
             Err(e) => (Config::default(), Some(format!("config.toml: {e}"))),
         }
+    }
+
+    /// Reads `config.toml` text, keeping values in range.
+    fn parse(text: &str) -> Result<Config, String> {
+        let mut c = toml::from_str::<Config>(text).map_err(|e| e.message().to_string())?;
+        c.dim = c.dim.clamp(0.0, 0.95);
+        c.toast_seconds = c.toast_seconds.clamp(0.4, 30.0);
+        // The Select tool came later with the key S: a config from before it that already
+        // uses S for another overlay key keeps it there, and Select starts without a key.
+        let has_select = toml::from_str::<toml::Table>(text).is_ok_and(|t| t.contains_key("select_key"));
+        if !has_select && c.overlay_keys_but_select().any(|k| k.trim().eq_ignore_ascii_case(c.select_key.trim())) {
+            c.select_key.clear();
+        }
+        Ok(c)
+    }
+
+    /// The overlay's keys other than the Select tool's.
+    fn overlay_keys_but_select(&self) -> impl Iterator<Item = &String> {
+        [
+            &self.mode_key,
+            &self.snip_record_key,
+            &self.move_key,
+            &self.pen_key,
+            &self.highlighter_key,
+            &self.arrow_key,
+            &self.line_key,
+            &self.rectangle_key,
+            &self.ellipse_key,
+            &self.text_key,
+            &self.step_key,
+            &self.pixelate_key,
+        ]
+        .into_iter()
     }
 
     pub fn save_dir(&self) -> PathBuf {
@@ -360,5 +392,18 @@ mod tests {
     fn template_matches_defaults() {
         let t: Config = toml::from_str(TEMPLATE).unwrap();
         assert_eq!(t, Config::default());
+        assert_eq!(Config::parse(TEMPLATE).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn select_key_never_takes_s_from_an_older_config() {
+        // Written before the Select tool, with S on the pen: the pen keeps it.
+        let c = Config::parse(r#"pen_key = "S""#).unwrap();
+        assert_eq!((c.pen_key.as_str(), c.select_key.as_str()), ("S", ""));
+        // S free: Select gets its default.
+        assert_eq!(Config::parse(r#"pen_key = "Q""#).unwrap().select_key, "S");
+        // Set on purpose (even to a clash, which the settings window reports): kept.
+        let both = ["pen_key = \"S\"", "select_key = \"S\""].join("\n");
+        assert_eq!(Config::parse(&both).unwrap().select_key, "S");
     }
 }
