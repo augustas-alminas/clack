@@ -36,6 +36,7 @@ pub struct Gfx {
     pub display_font: Vec<u16>,
     pub icons: IconSet,
     formats: RefCell<HashMap<(u32, i32, bool), IDWriteTextFormat>>,
+    checkers: RefCell<HashMap<(bool, u32), ID2D1BitmapBrush1>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,6 +119,7 @@ impl Gfx {
                 display_font,
                 icons,
                 formats: RefCell::new(HashMap::new()),
+                checkers: RefCell::new(HashMap::new()),
             })
         }
     }
@@ -145,6 +147,90 @@ impl Gfx {
                 stride,
                 &props,
             )
+        }
+    }
+
+    /// Uploads premultiplied BGRA pixels directly (`D2D1_ALPHA_MODE_PREMULTIPLIED`).
+    pub fn bitmap_pbgra(&self, w: u32, h: u32, pixels: &[u8], stride: u32) -> Result<ID2D1Bitmap1> {
+        unsafe {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                ..Default::default()
+            };
+            self.ctx.CreateBitmap(
+                D2D_SIZE_U { width: w, height: h },
+                Some(pixels.as_ptr() as *const _),
+                stride,
+                &props,
+            )
+        }
+    }
+
+    /// Downscales `src` (`w × h`) by `block` on the GPU to build a pixelation mosaic bitmap.
+    pub fn mosaic_from_bitmap(&self, src: &ID2D1Bitmap1, w: u32, h: u32, block: u32) -> Result<ID2D1Bitmap1> {
+        let block = block.max(2);
+        let mw = w.div_ceil(block).max(1);
+        let mh = h.div_ceil(block).max(1);
+        let target = self.target_bitmap(mw, mh)?;
+        unsafe {
+            self.ctx.SetTarget(&target);
+            self.ctx.BeginDraw();
+            self.ctx.SetTransform(&Matrix3x2::identity());
+            self.ctx.Clear(Some(&Color::hexa(0, 0.0).d2d()));
+            let dst = D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32 / block as f32, bottom: h as f32 / block as f32 };
+            let sr = D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32, bottom: h as f32 };
+            self.ctx.DrawBitmap(src, Some(&dst), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, Some(&sr), None);
+            let end = self.ctx.EndDraw(None, None);
+            self.ctx.SetTarget(None::<&ID2D1Image>);
+            end?;
+        }
+        Ok(target)
+    }
+
+    /// Fills `r` with a cached, GPU-tiled transparency checkerboard (`cell` px squares).
+    pub fn fill_checkerboard(&self, r: Rect, dark: bool, cell: u32) {
+        let cell = cell.clamp(4, 32);
+        let key = (dark, cell);
+        let existing = self.checkers.borrow().get(&key).cloned();
+        let brush = if let Some(b) = existing {
+            b
+        } else {
+            let tile = cell * 2;
+            let (a, b) = if dark {
+                ([0x2B, 0x2B, 0x30, 0xFF], [0x1F, 0x1F, 0x24, 0xFF])
+            } else {
+                ([0xE6, 0xE6, 0xEC, 0xFF], [0xD0, 0xD0, 0xD8, 0xFF])
+            };
+            let mut px = vec![0u8; (tile * tile * 4) as usize];
+            for y in 0..tile {
+                for x in 0..tile {
+                    let c = if ((x / cell) + (y / cell)).is_multiple_of(2) { a } else { b };
+                    let o = ((y * tile + x) * 4) as usize;
+                    px[o..o + 4].copy_from_slice(&c);
+                }
+            }
+            let Ok(bmp) = self.bitmap_pbgra(tile, tile, &px, tile * 4) else {
+                self.fill_rect(r, if dark { Color::hex(0x242428) } else { Color::hex(0xDCDCE0) });
+                return;
+            };
+            let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                extendModeX: D2D1_EXTEND_MODE_WRAP,
+                extendModeY: D2D1_EXTEND_MODE_WRAP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            };
+            let Ok(br) = (unsafe { self.ctx.CreateBitmapBrush(&bmp, Some(&props), None) }) else {
+                self.fill_rect(r, if dark { Color::hex(0x242428) } else { Color::hex(0xDCDCE0) });
+                return;
+            };
+            self.checkers.borrow_mut().insert(key, br.clone());
+            br
+        };
+        unsafe {
+            brush.SetTransform(&Matrix3x2::translation(r.x0.floor(), r.y0.floor()));
+            self.ctx.FillRectangle(&r.d2d(), &brush);
         }
     }
 
@@ -181,6 +267,7 @@ impl Gfx {
             self.ctx.SetTarget(&target);
             self.ctx.BeginDraw();
             self.ctx.SetTransform(&Matrix3x2::identity());
+            self.ctx.Clear(Some(&Color::hexa(0, 0.0).d2d()));
             draw();
             self.ctx.SetTransform(&Matrix3x2::identity());
             let end = self.ctx.EndDraw(None, None);

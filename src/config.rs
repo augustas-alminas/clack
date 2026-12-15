@@ -27,6 +27,8 @@ pub struct Config {
     pub mode_key: String,
     /// Key inside the overlay that switches between snipping and recording. Empty = off.
     pub snip_record_key: String,
+    /// Key inside the overlay that opens the selection in the image editor. Empty = off.
+    pub edit_key: String,
     /// Tool keys inside the overlay. Empty = off.
     pub move_key: String,
     pub select_key: String,
@@ -66,6 +68,7 @@ impl Default for Config {
             record_start_hotkey: String::new(),
             mode_key: "Tab".into(),
             snip_record_key: "Ctrl+R".into(),
+            edit_key: "Ctrl+E".into(),
             move_key: Tool::Crop.key().to_string(),
             select_key: Tool::Select.key().to_string(),
             pen_key: Tool::Pen.key().to_string(),
@@ -109,9 +112,11 @@ record_hotkey = ""
 record_start_hotkey = ""
 
 # Keys inside the overlay. The first cycles Area, Window and Screen (add Shift to go back);
-# the second switches between snipping and recording. Leave empty to turn off.
+# the second switches between snipping and recording; the third opens the image editor.
+# Leave empty to turn off.
 mode_key = "Tab"
 snip_record_key = "Ctrl+R"
+edit_key = "Ctrl+E"
 
 # Tool keys inside the overlay. Leave empty to turn one off.
 move_key = "V"
@@ -200,32 +205,40 @@ impl Config {
         let mut c = toml::from_str::<Config>(text).map_err(|e| e.message().to_string())?;
         c.dim = c.dim.clamp(0.0, 0.95);
         c.toast_seconds = c.toast_seconds.clamp(0.4, 30.0);
-        // The Select tool came later with the key S: a config from before it that already
-        // uses S for another overlay key keeps it there, and Select starts without a key.
-        let has_select = toml::from_str::<toml::Table>(text).is_ok_and(|t| t.contains_key("select_key"));
-        if !has_select && c.overlay_keys_but_select().any(|k| k.trim().eq_ignore_ascii_case(c.select_key.trim())) {
+        // Keys added in later versions keep any existing user binding intact if there's a clash.
+        let table = toml::from_str::<toml::Table>(text).ok();
+        let has_select = table.as_ref().is_some_and(|t| t.contains_key("select_key"));
+        if !has_select && c.overlay_keys_except("select_key").any(|k| k.trim().eq_ignore_ascii_case(c.select_key.trim())) {
             c.select_key.clear();
+        }
+        let has_edit = table.as_ref().is_some_and(|t| t.contains_key("edit_key"));
+        if !has_edit && c.overlay_keys_except("edit_key").any(|k| k.trim().eq_ignore_ascii_case(c.edit_key.trim())) {
+            c.edit_key.clear();
         }
         Ok(c)
     }
 
-    /// The overlay's keys other than the Select tool's.
-    fn overlay_keys_but_select(&self) -> impl Iterator<Item = &String> {
+    /// All overlay keys except `skip`.
+    fn overlay_keys_except<'a>(&'a self, skip: &'a str) -> impl Iterator<Item = &'a String> {
         [
-            &self.mode_key,
-            &self.snip_record_key,
-            &self.move_key,
-            &self.pen_key,
-            &self.highlighter_key,
-            &self.arrow_key,
-            &self.line_key,
-            &self.rectangle_key,
-            &self.ellipse_key,
-            &self.text_key,
-            &self.step_key,
-            &self.pixelate_key,
+            ("mode_key", &self.mode_key),
+            ("snip_record_key", &self.snip_record_key),
+            ("edit_key", &self.edit_key),
+            ("move_key", &self.move_key),
+            ("select_key", &self.select_key),
+            ("pen_key", &self.pen_key),
+            ("highlighter_key", &self.highlighter_key),
+            ("arrow_key", &self.arrow_key),
+            ("line_key", &self.line_key),
+            ("rectangle_key", &self.rectangle_key),
+            ("ellipse_key", &self.ellipse_key),
+            ("text_key", &self.text_key),
+            ("step_key", &self.step_key),
+            ("pixelate_key", &self.pixelate_key),
         ]
         .into_iter()
+        .filter(move |(name, _)| *name != skip)
+        .map(|(_, v)| v)
     }
 
     pub fn save_dir(&self) -> PathBuf {
@@ -339,6 +352,8 @@ pub struct UiState {
     pub gif_fps: u32,
     pub mp4_fps: u32,
     pub export_size: String,
+    /// Last export format in the image editor: "png" or "jpg".
+    pub img_format: String,
     /// Unix timestamp (seconds) of the last automatic update check.
     pub last_update_check: u64,
 }
@@ -355,6 +370,7 @@ impl Default for UiState {
             gif_fps: 20,
             mp4_fps: 30,
             export_size: "auto".into(),
+            img_format: "png".into(),
             last_update_check: 0,
         }
     }
@@ -405,5 +421,14 @@ mod tests {
         // Set on purpose (even to a clash, which the settings window reports): kept.
         let both = ["pen_key = \"S\"", "select_key = \"S\""].join("\n");
         assert_eq!(Config::parse(&both).unwrap().select_key, "S");
+    }
+
+    #[test]
+    fn edit_key_never_takes_ctrl_e_from_an_older_config() {
+        let c = Config::parse(r#"snip_record_key = "Ctrl+E""#).unwrap();
+        assert_eq!((c.snip_record_key.as_str(), c.edit_key.as_str()), ("Ctrl+E", ""));
+        assert_eq!(Config::parse(r#"pen_key = "Q""#).unwrap().edit_key, "Ctrl+E");
+        let both = ["snip_record_key = \"Ctrl+E\"", "edit_key = \"Ctrl+E\""].join("\n");
+        assert_eq!(Config::parse(&both).unwrap().edit_key, "Ctrl+E");
     }
 }

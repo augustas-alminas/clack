@@ -17,6 +17,7 @@ macro_rules! slot_field {
             Slot::RecordStart => $($r)+ $cfg.record_start_hotkey,
             Slot::ModeNext => $($r)+ $cfg.mode_key,
             Slot::SnipRecord => $($r)+ $cfg.snip_record_key,
+            Slot::Edit => $($r)+ $cfg.edit_key,
             Slot::Tool(t) => match t {
                 Tool::Crop => $($r)+ $cfg.move_key,
                 Tool::Select => $($r)+ $cfg.select_key,
@@ -48,6 +49,8 @@ pub enum Slot {
     ModeNext,
     /// Overlay key: switch between snipping and recording.
     SnipRecord,
+    /// Overlay key: open selection in the image editor.
+    Edit,
     /// Overlay key: pick a tool.
     Tool(Tool),
 }
@@ -55,13 +58,14 @@ pub enum Slot {
 /// Shortcuts registered system-wide (the others are keys inside the overlay).
 pub const SLOTS: [Slot; 4] = [Slot::Snip, Slot::Screen, Slot::Record, Slot::RecordStart];
 /// Every shortcut, global ones first (`Slot::index` is the position here).
-pub const ALL_SLOTS: [Slot; 17] = [
+pub const ALL_SLOTS: [Slot; 18] = [
     Slot::Snip,
     Slot::Screen,
     Slot::Record,
     Slot::RecordStart,
     Slot::ModeNext,
     Slot::SnipRecord,
+    Slot::Edit,
     Slot::Tool(TOOLS[0]),
     Slot::Tool(TOOLS[1]),
     Slot::Tool(TOOLS[2]),
@@ -84,6 +88,7 @@ impl Slot {
             Slot::RecordStart => "Start / stop recording",
             Slot::ModeNext => "Switch capture mode",
             Slot::SnipRecord => "Switch snip / record",
+            Slot::Edit => "Open in image editor",
             Slot::Tool(t) => t.label(),
         }
     }
@@ -97,7 +102,8 @@ impl Slot {
             Slot::RecordStart => 3,
             Slot::ModeNext => 4,
             Slot::SnipRecord => 5,
-            Slot::Tool(t) => 6 + TOOLS.iter().position(|x| *x == t).unwrap_or(0),
+            Slot::Edit => 6,
+            Slot::Tool(t) => 7 + TOOLS.iter().position(|x| *x == t).unwrap_or(0),
         }
     }
 
@@ -115,6 +121,7 @@ impl Slot {
             Slot::RecordStart => "record_start_hotkey",
             Slot::ModeNext => "mode_key",
             Slot::SnipRecord => "snip_record_key",
+            Slot::Edit => "edit_key",
             Slot::Tool(t) => match t {
                 Tool::Crop => "move_key",
                 Tool::Select => "select_key",

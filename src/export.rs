@@ -17,8 +17,10 @@ pub const WM_EXPORT_DONE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP 
 
 /// What to write.
 pub enum Content {
-    /// Top-down BGRA rows, stride = w * 4: encoded as PNG.
+    /// Top-down premultiplied BGRA rows, stride = w * 4: encoded as PNG (RGB or RGBA auto).
     Image(Vec<u8>),
+    /// Top-down premultiplied BGRA rows, stride = w * 4: encoded as high-quality JPG (white fill).
+    ImageJpg(Vec<u8>),
     /// A finished file (a recording), with its extension.
     Encoded { bytes: Arc<Vec<u8>>, ext: &'static str },
 }
@@ -102,6 +104,13 @@ fn run(job: Job, notify: HWND) -> Outcome {
                 return out;
             }
         },
+        Content::ImageJpg(bgra) => match crate::imageio::encode_jpg(bgra, job.w, job.h, [255, 255, 255]) {
+            Ok(j) => (Arc::new(j), "jpg"),
+            Err(e) => {
+                out.result = Err(format!("JPG encoding failed: {e}"));
+                return out;
+            }
+        },
         Content::Encoded { bytes, ext } => (bytes.clone(), ext),
     };
     progress(notify, job.id, 0.92);
@@ -115,7 +124,8 @@ fn run(job: Job, notify: HWND) -> Outcome {
     out.bytes = data.len() as u64;
     if job.copy {
         let image = match &job.content {
-            Content::Image(bgra) if job.copy_image => Some((bgra.as_slice(), job.w, job.h, data.as_slice())),
+            Content::Image(bgra) if job.copy_image => Some(crate::clipboard::ClipImage { bgra, w: job.w, h: job.h, png: Some(&data) }),
+            Content::ImageJpg(bgra) if job.copy_image => Some(crate::clipboard::ClipImage { bgra, w: job.w, h: job.h, png: None }),
             _ => None,
         };
         out.payload = Some(Payload::build(Some(&path), image));
@@ -131,7 +141,7 @@ fn encode_png(bgra: &[u8], w: u32, h: u32, id: u64, notify: HWND) -> Result<Vec<
     }
     let hwnd = notify.0 as isize;
     let last = std::sync::atomic::AtomicU32::new(0);
-    Ok(crate::pngfast::encode(bgra, w, h, &|p| {
+    Ok(crate::pngfast::encode_rgba_auto(bgra, w, h, &|p| {
         // Report in ~5% steps; called from the encoder's worker threads.
         let step = (p * 20.0) as u32;
         if last.fetch_max(step, std::sync::atomic::Ordering::Relaxed) < step {

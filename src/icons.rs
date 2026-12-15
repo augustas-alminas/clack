@@ -51,9 +51,23 @@ pub enum Icon {
     Camera,
     ChevronRight,
     Keyboard,
+    Edit,
+    Mirror,
+    RotateCcw,
+    RotateCw,
+    FlipH,
+    FlipV,
+    Resize,
+    Eyedropper,
+    ZoomIn,
+    ZoomOut,
+    Fit,
+    Lock,
+    Unlock,
+    Duplicate,
 }
 
-const ALL: [Icon; 40] = [
+const ALL: [Icon; 54] = [
     Icon::Crop,
     Icon::Select,
     Icon::Pen,
@@ -94,6 +108,20 @@ const ALL: [Icon; 40] = [
     Icon::Camera,
     Icon::ChevronRight,
     Icon::Keyboard,
+    Icon::Edit,
+    Icon::Mirror,
+    Icon::RotateCcw,
+    Icon::RotateCw,
+    Icon::FlipH,
+    Icon::FlipV,
+    Icon::Resize,
+    Icon::Eyedropper,
+    Icon::ZoomIn,
+    Icon::ZoomOut,
+    Icon::Fit,
+    Icon::Lock,
+    Icon::Unlock,
+    Icon::Duplicate,
 ];
 
 /// (path data, filled?)
@@ -201,6 +229,76 @@ fn def(icon: Icon) -> &'static [(&'static str, bool)] {
             ("M12 3v12", false),
             ("M7 11l5 5 5-5", false),
             ("M5 20h14", false),
+        ],
+        Icon::Edit => &[
+            ("M11 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-6", false),
+            ("M18.5 2.5a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4z", false),
+        ],
+        Icon::Mirror => &[
+            ("M12 2.5v19", false),
+            ("M3.5 6.5h5.5v11H3.5z", true),
+            ("M15 6.5h5.5v11H15z", false),
+        ],
+        Icon::RotateCcw => &[
+            ("M3.5 12a8.5 8.5 0 1 0 2.6-6.1L3.5 8.5", false),
+            ("M3.5 3.5v5h5", false),
+        ],
+        Icon::RotateCw => &[
+            ("M20.5 12a8.5 8.5 0 1 1-2.6-6.1L20.5 8.5", false),
+            ("M20.5 3.5v5h-5", false),
+        ],
+        Icon::FlipH => &[
+            ("M12 3v18", false),
+            ("M8.5 7.5L3.5 12l5 4.5z", false),
+            ("M15.5 7.5L20.5 12l-5 4.5z", true),
+        ],
+        Icon::FlipV => &[
+            ("M3 12h18", false),
+            ("M7.5 8.5L12 3.5l4.5 5z", false),
+            ("M7.5 15.5L12 20.5l4.5-5z", true),
+        ],
+        Icon::Resize => &[
+            ("M14.5 4h5.5v5.5", false),
+            ("M20 4l-6 6", false),
+            ("M9.5 20H4v-5.5", false),
+            ("M4 20l6-6", false),
+        ],
+        Icon::Eyedropper => &[
+            ("M19.5 4.5a2.2 2.2 0 0 0-3.1 0L13 7.9l3.1 3.1 3.4-3.4a2.2 2.2 0 0 0 0-3.1z", true),
+            ("M11.5 6.5l6 6", false),
+            ("M13 10.5L6.5 17 4 20l3-2.5 6.5-6.5", false),
+        ],
+        Icon::ZoomIn => &[
+            ("M10.5 3.5a7 7 0 1 1 0 14a7 7 0 1 1 0-14z", false),
+            ("M15.8 15.8L20.8 20.8", false),
+            ("M7 10.5h7", false),
+            ("M10.5 7v7", false),
+        ],
+        Icon::ZoomOut => &[
+            ("M10.5 3.5a7 7 0 1 1 0 14a7 7 0 1 1 0-14z", false),
+            ("M15.8 15.8L20.8 20.8", false),
+            ("M7 10.5h7", false),
+        ],
+        Icon::Fit => &[
+            ("M4 9V5a1 1 0 0 1 1-1h4", false),
+            ("M15 4h4a1 1 0 0 1 1 1v4", false),
+            ("M20 15v4a1 1 0 0 1-1 1h-4", false),
+            ("M9 20H5a1 1 0 0 1-1-1v-4", false),
+            ("M9 9h6v6H9z", false),
+        ],
+        Icon::Lock => &[
+            ("M6 11h12a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 18 21H6a1.5 1.5 0 0 1-1.5-1.5v-7A1.5 1.5 0 0 1 6 11z", false),
+            ("M8 11V7.5a4 4 0 0 1 8 0V11", false),
+        ],
+        Icon::Unlock => &[
+            ("M6 11h12a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 18 21H6a1.5 1.5 0 0 1-1.5-1.5v-7A1.5 1.5 0 0 1 6 11z", false),
+            ("M8 11V7.5a4 4 0 0 1 7.6-1.7", false),
+        ],
+        Icon::Duplicate => &[
+            ("M9 9h10a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 19 21H9a1.5 1.5 0 0 1-1.5-1.5v-9A1.5 1.5 0 0 1 9 9z", false),
+            ("M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5", false),
+            ("M14 12.5v5", false),
+            ("M11.5 15h5", false),
         ],
     }
 }

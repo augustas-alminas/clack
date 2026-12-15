@@ -4,15 +4,15 @@
 //! All data is rendered up front into HGLOBALs (no delayed rendering), so the clipboard
 //! content stays valid regardless of what happens to this process afterwards.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
-use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
+use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BITMAPV5HEADER, BI_BITFIELDS, BI_RGB};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
-use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
-use windows::Win32::UI::Shell::DROPFILES;
+use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
 
 /// Ready-to-publish clipboard payload. Built on the worker thread.
 pub struct Payload {
@@ -46,9 +46,16 @@ fn alloc(bytes: &[u8]) -> Option<HGLOBAL> {
     }
 }
 
+/// Ready-to-publish clipboard image data: premultiplied BGRA pixels + size + optional encoded PNG.
+pub struct ClipImage<'a> {
+    pub bgra: &'a [u8],
+    pub w: u32,
+    pub h: u32,
+    pub png: Option<&'a [u8]>,
+}
+
 impl Payload {
-    /// `bgra`: top-down BGRA rows (alpha ignored), `png`: the encoded file bytes.
-    pub fn build(path: Option<&Path>, image: Option<(&[u8], u32, u32, &[u8])>) -> Payload {
+    pub fn build(path: Option<&Path>, image: Option<ClipImage<'_>>) -> Payload {
         let mut items = Vec::new();
         unsafe {
             if let Some(path) = path {
@@ -89,11 +96,13 @@ impl Payload {
                     }
                 }
             }
-            if let Some((bgra, w, h, png)) = image {
-                let png_fmt = RegisterClipboardFormatW(w!("PNG"));
-                if png_fmt != 0 {
-                    if let Some(hg) = alloc(png) {
-                        items.push((png_fmt, hg));
+            if let Some(ClipImage { bgra, w, h, png }) = image {
+                if let Some(png) = png {
+                    let png_fmt = RegisterClipboardFormatW(w!("PNG"));
+                    if png_fmt != 0 {
+                        if let Some(hg) = alloc(png) {
+                            items.push((png_fmt, hg));
+                        }
                     }
                 }
                 if let Some(hg) = dib(bgra, w, h) {
@@ -177,7 +186,14 @@ fn dib(bgra: &[u8], w: u32, h: u32) -> Option<HGLOBAL> {
             let src = &bgra[y * row..(y + 1) * row];
             let d = &mut dst[(h as usize - 1 - y) * row..(h as usize - y) * row];
             d.copy_from_slice(src);
+            // Composite premultiplied transparency over white for opaque CF_DIB receivers.
             for px in d.as_chunks_mut::<4>().0 {
+                let inv = 255 - px[3];
+                if inv != 0 {
+                    px[0] = px[0].saturating_add(inv);
+                    px[1] = px[1].saturating_add(inv);
+                    px[2] = px[2].saturating_add(inv);
+                }
                 px[3] = 255;
             }
         }
@@ -220,6 +236,212 @@ pub fn set_text(owner: HWND, text: &str) -> bool {
     p.publish(owner)
 }
 
+/// Copies a sub-region image patch (in-editor Cut / Copy) as `"PNG"` + `CF_DIB`.
+pub fn set_image_only(owner: HWND, pbgra: &[u8], w: u32, h: u32) -> bool {
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let png = crate::pngfast::encode_rgba_auto(pbgra, w, h, &|_| {});
+    let mut p = Payload::build(None, Some(ClipImage { bgra: pbgra, w, h, png: Some(&png) }));
+    p.publish(owner)
+}
+
+/// Reads an image from the clipboard: `"PNG"` (alpha-preserving) → `CF_DIBV5` → `CF_DIB` →
+/// single-file `CF_HDROP` image. Returns `Ok(None)` when the clipboard holds no image.
+pub fn get_image(owner: HWND) -> Result<Option<crate::imageio::ImageBuf>, String> {
+    let (png_bytes, dibv5_bytes, dib_bytes, file_path) = unsafe {
+        if OpenClipboard(Some(owner)).is_err() {
+            return Err("Could not open the clipboard.".into());
+        }
+        let read_raw = |fmt: u32| -> Option<Vec<u8>> {
+            let h = GetClipboardData(fmt).ok()?;
+            let hg = HGLOBAL(h.0);
+            let len = GlobalSize(hg);
+            if len == 0 {
+                return None;
+            }
+            let ptr = GlobalLock(hg) as *const u8;
+            if ptr.is_null() {
+                return None;
+            }
+            let v = std::slice::from_raw_parts(ptr, len).to_vec();
+            let _ = GlobalUnlock(hg);
+            Some(v)
+        };
+        let png_fmt = RegisterClipboardFormatW(w!("PNG"));
+        let png = if png_fmt != 0 { read_raw(png_fmt) } else { None };
+        let dibv5 = if png.is_none() { read_raw(CF_DIBV5.0 as u32) } else { None };
+        let dib = if png.is_none() && dibv5.is_none() { read_raw(CF_DIB.0 as u32) } else { None };
+        let file = if png.is_none() && dibv5.is_none() && dib.is_none() {
+            GetClipboardData(CF_HDROP.0 as u32).ok().and_then(|h| {
+                let hd = HDROP(h.0);
+                if DragQueryFileW(hd, u32::MAX, None) != 1 {
+                    return None;
+                }
+                let mut buf = [0u16; 1024];
+                let n = DragQueryFileW(hd, 0, Some(&mut buf)) as usize;
+                let p = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+                crate::imageio::is_image_path(&p).then_some(p)
+            })
+        } else {
+            None
+        };
+        let _ = CloseClipboard();
+        (png, dibv5, dib, file)
+    };
+
+    if let Some(bytes) = png_bytes {
+        return crate::imageio::decode_bytes(&bytes).map(Some);
+    }
+    if let Some(bytes) = dibv5_bytes {
+        return parse_dib(&bytes, true).map(Some);
+    }
+    if let Some(bytes) = dib_bytes {
+        return parse_dib(&bytes, false).map(Some);
+    }
+    if let Some(path) = file_path {
+        return crate::imageio::decode_file(&path).map(Some);
+    }
+    Ok(None)
+}
+
+fn parse_dib(bytes: &[u8], is_v5: bool) -> Result<crate::imageio::ImageBuf, String> {
+    let hdr_min = std::mem::size_of::<BITMAPINFOHEADER>();
+    if bytes.len() < hdr_min {
+        return Err("Clipboard DIB header is truncated.".into());
+    }
+    let hdr: BITMAPINFOHEADER = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const BITMAPINFOHEADER) };
+    let header_size = hdr.biSize as usize;
+    if header_size < hdr_min || header_size > bytes.len() {
+        return Err("Invalid clipboard DIB header size.".into());
+    }
+    let w = hdr.biWidth;
+    let raw_h = hdr.biHeight;
+    if w <= 0 || raw_h == 0 {
+        return Err("Clipboard image has zero dimensions.".into());
+    }
+    let top_down = raw_h < 0;
+    let h = raw_h.unsigned_abs();
+    let w = w as u32;
+    if w > crate::imageio::MAX_DIM || h > crate::imageio::MAX_DIM {
+        return Err(format!("Clipboard image {w} × {h} is too large."));
+    }
+
+    let comp = hdr.biCompression;
+    let mut pixel_off = header_size;
+    // For BITMAPINFOHEADER (40 bytes) with BI_BITFIELDS, 3 DWORD channel masks follow the header.
+    let mut masks = [0x00FF0000u32, 0x0000FF00u32, 0x000000FFu32, 0xFF000000u32];
+    let mut has_v5_alpha_mask = false;
+    if is_v5 && header_size >= std::mem::size_of::<BITMAPV5HEADER>() {
+        let v5: BITMAPV5HEADER = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const BITMAPV5HEADER) };
+        if comp == BI_BITFIELDS.0 {
+            masks = [v5.bV5RedMask, v5.bV5GreenMask, v5.bV5BlueMask, v5.bV5AlphaMask];
+        }
+        has_v5_alpha_mask = v5.bV5AlphaMask != 0;
+    } else if comp == BI_BITFIELDS.0 && header_size == hdr_min {
+        if bytes.len() < pixel_off + 12 {
+            return Err("Clipboard DIB bitfields truncated.".into());
+        }
+        masks[0] = u32::from_le_bytes(bytes[pixel_off..pixel_off + 4].try_into().unwrap());
+        masks[1] = u32::from_le_bytes(bytes[pixel_off + 4..pixel_off + 8].try_into().unwrap());
+        masks[2] = u32::from_le_bytes(bytes[pixel_off + 8..pixel_off + 12].try_into().unwrap());
+        masks[3] = 0;
+        pixel_off += 12;
+    }
+
+    if comp != BI_RGB.0 && comp != BI_BITFIELDS.0 {
+        return Err("Unsupported compressed clipboard DIB format.".into());
+    }
+
+    let bpp = hdr.biBitCount;
+    if bpp != 24 && bpp != 32 {
+        return Err(format!("Unsupported clipboard DIB bit depth ({bpp}-bit)."));
+    }
+
+    let row_bytes = (w as usize * bpp as usize).div_ceil(32) * 4;
+    let need = pixel_off.checked_add(row_bytes.checked_mul(h as usize).ok_or("DIB overflow")?).ok_or("DIB overflow")?;
+    if bytes.len() < need {
+        return Err("Clipboard DIB pixel data is truncated.".into());
+    }
+
+    let mut out = vec![0u8; w as usize * h as usize * 4];
+    if bpp == 24 {
+        for y in 0..h as usize {
+            let sy = if top_down { y } else { h as usize - 1 - y };
+            let src = &bytes[pixel_off + sy * row_bytes..];
+            let dst = &mut out[y * w as usize * 4..(y + 1) * w as usize * 4];
+            for x in 0..w as usize {
+                dst[x * 4] = src[x * 3];
+                dst[x * 4 + 1] = src[x * 3 + 1];
+                dst[x * 4 + 2] = src[x * 3 + 2];
+                dst[x * 4 + 3] = 255;
+            }
+        }
+        return Ok(crate::imageio::ImageBuf { w, h, pixels: out });
+    }
+
+    // 32-bpp: extract channels using masks (BI_RGB is standard BGRA).
+    let (r_sh, g_sh, b_sh, a_sh) = (
+        masks[0].trailing_zeros(),
+        masks[1].trailing_zeros(),
+        masks[2].trailing_zeros(),
+        masks[3].trailing_zeros(),
+    );
+    let mut any_alpha = false;
+    let mut all_alpha_zero = true;
+    for y in 0..h as usize {
+        let sy = if top_down { y } else { h as usize - 1 - y };
+        let src = &bytes[pixel_off + sy * row_bytes..];
+        let dst = &mut out[y * w as usize * 4..(y + 1) * w as usize * 4];
+        for x in 0..w as usize {
+            let v = u32::from_le_bytes(src[x * 4..x * 4 + 4].try_into().unwrap());
+            let (b, g, r, a) = if comp == BI_BITFIELDS.0 {
+                (
+                    ((v & masks[2]) >> b_sh) as u8,
+                    ((v & masks[1]) >> g_sh) as u8,
+                    ((v & masks[0]) >> r_sh) as u8,
+                    if masks[3] != 0 { ((v & masks[3]) >> a_sh) as u8 } else { 255 },
+                )
+            } else {
+                (src[x * 4], src[x * 4 + 1], src[x * 4 + 2], src[x * 4 + 3])
+            };
+            if a != 0 {
+                all_alpha_zero = false;
+            }
+            if a != 255 {
+                any_alpha = true;
+            }
+            dst[x * 4] = b;
+            dst[x * 4 + 1] = g;
+            dst[x * 4 + 2] = r;
+            dst[x * 4 + 3] = a;
+        }
+    }
+
+    // Legacy GDI / apps often leave the 4th byte as 0 for opaque 32-bpp DIBs.
+    let use_alpha = (has_v5_alpha_mask || any_alpha) && !all_alpha_zero;
+    if !use_alpha {
+        for px in out.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+    } else {
+        // Premultiply straight BGRA -> PBGRA.
+        for px in out.chunks_exact_mut(4) {
+            let a = px[3] as u16;
+            if a == 0 {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+            } else if a < 255 {
+                px[0] = ((px[0] as u16 * a + 127) / 255) as u8;
+                px[1] = ((px[1] as u16 * a + 127) / 255) as u8;
+                px[2] = ((px[2] as u16 * a + 127) / 255) as u8;
+            }
+        }
+    }
+    Ok(crate::imageio::ImageBuf { w, h, pixels: out })
+}
+
 trait EncodeWideVec {
     fn encode_wide_vec(&self) -> Vec<u16>;
 }
@@ -228,5 +450,75 @@ impl EncodeWideVec for std::ffi::OsStr {
     fn encode_wide_vec(&self) -> Vec<u16> {
         use std::os::windows::ffi::OsStrExt;
         self.encode_wide().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_dib_24bpp_bottom_up() {
+        let (w, h) = (3i32, 2i32);
+        let row = (w as usize * 24).div_ceil(32) * 4; // 12 bytes per row
+        let hdr = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: h,
+            biPlanes: 1,
+            biBitCount: 24,
+            biCompression: BI_RGB.0,
+            biSizeImage: (row * h as usize) as u32,
+            ..Default::default()
+        };
+        let mut bytes = vec![0u8; std::mem::size_of::<BITMAPINFOHEADER>() + row * h as usize];
+        unsafe {
+            std::ptr::copy_nonoverlapping(&hdr as *const _ as *const u8, bytes.as_mut_ptr(), std::mem::size_of::<BITMAPINFOHEADER>());
+        }
+        let off = std::mem::size_of::<BITMAPINFOHEADER>();
+        // Bottom row (y=1): blue pixel at x=0
+        bytes[off] = 250;
+        bytes[off + 1] = 10;
+        bytes[off + 2] = 20;
+        // Top row (y=0): red pixel at x=2
+        bytes[off + row + 6] = 5;
+        bytes[off + row + 7] = 15;
+        bytes[off + row + 8] = 240;
+
+        let img = parse_dib(&bytes, false).expect("parse 24-bpp DIB");
+        assert_eq!((img.w, img.h), (3, 2));
+        assert_eq!(img.pixel_straight(0, 1), (20, 10, 250, 255));
+        assert_eq!(img.pixel_straight(2, 0), (240, 15, 5, 255));
+    }
+
+    #[test]
+    fn parse_dib_v5_premultiplies_alpha() {
+        let hdr = BITMAPV5HEADER {
+            bV5Size: std::mem::size_of::<BITMAPV5HEADER>() as u32,
+            bV5Width: 2,
+            bV5Height: -1, // top-down
+            bV5Planes: 1,
+            bV5BitCount: 32,
+            bV5Compression: BI_BITFIELDS,
+            bV5RedMask: 0x00FF0000,
+            bV5GreenMask: 0x0000FF00,
+            bV5BlueMask: 0x000000FF,
+            bV5AlphaMask: 0xFF000000,
+            ..Default::default()
+        };
+        let hsize = std::mem::size_of::<BITMAPV5HEADER>();
+        let mut bytes = vec![0u8; hsize + 8];
+        unsafe {
+            std::ptr::copy_nonoverlapping(&hdr as *const _ as *const u8, bytes.as_mut_ptr(), hsize);
+        }
+        // Pixel 0: straight red 200, alpha 128 -> premul R ~100, A=128
+        bytes[hsize..hsize + 4].copy_from_slice(&0x80C80000u32.to_le_bytes());
+        // Pixel 1: fully transparent
+        bytes[hsize + 4..hsize + 8].copy_from_slice(&0x00FFFFFFu32.to_le_bytes());
+
+        let img = parse_dib(&bytes, true).expect("parse DIBV5");
+        assert_eq!(img.pixels[3], 128);
+        assert!((img.pixels[2] as i32 - 100).abs() <= 1);
+        assert_eq!(&img.pixels[4..8], &[0, 0, 0, 0]);
     }
 }

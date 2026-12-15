@@ -145,6 +145,8 @@ pub const ID_OPEN_RECORDINGS: usize = 5;
 pub const ID_SETTINGS: usize = 6;
 pub const ID_UPDATE: usize = 7;
 pub const ID_QUIT: usize = 9;
+pub const ID_EDIT_CLIPBOARD: usize = 10;
+pub const ID_OPEN_IMAGE: usize = 11;
 
 pub struct MenuInfo {
     pub hotkey: String,
@@ -176,6 +178,9 @@ pub fn show_menu(hwnd: HWND, at: POINT, info: &MenuInfo) -> usize {
         } else {
             add(ID_RECORD, &with_key("Record", &info.record_hotkey));
         }
+        sep();
+        add(ID_EDIT_CLIPBOARD, "Edit clipboard image");
+        add(ID_OPEN_IMAGE, "Open image…");
         sep();
         add(ID_OPEN_FOLDER, "Open screenshots folder");
         add(ID_OPEN_RECORDINGS, "Open recordings folder");
@@ -224,6 +229,35 @@ pub fn pick_folder(owner: HWND, current: &std::path::Path, title: &str) -> Optio
         let s = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as *const _));
         let _ = dlg.cast::<IFileDialog>();
+        s.map(PathBuf::from)
+    }
+}
+
+/// Modal image file picker for "Open image…".
+pub fn pick_image(owner: HWND, current: &std::path::Path) -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    unsafe {
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dlg.GetOptions().unwrap_or_default();
+        dlg.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST).ok()?;
+        let _ = dlg.SetTitle(w!("Open image in Clack"));
+        let filters = [
+            COMDLG_FILTERSPEC {
+                pszName: w!("Images"),
+                pszSpec: w!("*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.tif;*.tiff"),
+            },
+            COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
+        ];
+        let _ = dlg.SetFileTypes(&filters);
+        let cur = HSTRING::from(current.as_os_str());
+        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&cur, None) {
+            let _ = dlg.SetFolder(&item);
+        }
+        dlg.Show(Some(owner)).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
         s.map(PathBuf::from)
     }
 }

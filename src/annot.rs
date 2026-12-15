@@ -3,9 +3,11 @@
 
 use std::cell::RefCell;
 
+use windows::core::PCWSTR;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
+use windows::Win32::UI::WindowsAndMessaging::{IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE};
 
 use crate::gfx::{layout_size, Gfx, W_BOLD, W_SEMIBOLD};
 use crate::icons::Icon;
@@ -163,6 +165,85 @@ impl Annot {
             Shape::Counter { center, .. } => *center = center.add(d),
         }
         *self.geom.borrow_mut() = None;
+    }
+
+    /// Maps every geometric point in the annotation through `f`; text keeps its upright orientation
+    /// by mapping its bounding-box center (using `text_size` if known) instead of flipping glyphs.
+    fn map_pts(&mut self, f: impl Fn(Pt) -> Pt, text_size: Option<(f32, f32)>) {
+        match &mut self.shape {
+            Shape::Pen(pts) | Shape::Highlighter(pts) => pts.iter_mut().for_each(|p| *p = f(*p)),
+            Shape::Line(a, b) | Shape::Arrow(a, b) => {
+                *a = f(*a);
+                *b = f(*b);
+            }
+            Shape::Rect(a, b) | Shape::Ellipse(a, b) | Shape::Pixelate(a, b) => {
+                let p = f(*a);
+                let q = f(*b);
+                *a = Pt::new(p.x.min(q.x), p.y.min(q.y));
+                *b = Pt::new(p.x.max(q.x), p.y.max(q.y));
+            }
+            Shape::Counter { center, .. } => *center = f(*center),
+            Shape::Text { pos, size, .. } => {
+                let (tw, th) = text_size.unwrap_or((*size, *size * 1.2));
+                let c = Pt::new(pos.x + tw * 0.5, pos.y + th * 0.5);
+                let nc = f(c);
+                *pos = Pt::new((nc.x - tw * 0.5).round(), (nc.y - th * 0.5).round());
+            }
+        }
+        *self.geom.borrow_mut() = None;
+    }
+
+    fn text_box(&self, g: Option<&Gfx>) -> Option<(f32, f32)> {
+        if !matches!(self.shape, Shape::Text { .. }) {
+            return None;
+        }
+        g.and_then(|g| self.text_layout(g)).map(|l| layout_size(&l))
+    }
+
+    /// Mirrors horizontally inside an image of width `w`.
+    pub fn flip_h(&mut self, w: f32, g: Option<&Gfx>) {
+        let tb = self.text_box(g);
+        self.map_pts(|p| Pt::new(w - p.x, p.y), tb);
+    }
+
+    /// Mirrors vertically inside an image of height `h`.
+    pub fn flip_v(&mut self, h: f32, g: Option<&Gfx>) {
+        let tb = self.text_box(g);
+        self.map_pts(|p| Pt::new(p.x, h - p.y), tb);
+    }
+
+    /// Rotates 90° clockwise inside an image of size `w × h` (new size `h × w`).
+    pub fn rotate_cw(&mut self, _w: f32, h: f32, g: Option<&Gfx>) {
+        let tb = self.text_box(g);
+        self.map_pts(|p| Pt::new(h - p.y, p.x), tb);
+    }
+
+    /// Rotates 90° counter-clockwise inside an image of size `w × h` (new size `h × w`).
+    pub fn rotate_ccw(&mut self, w: f32, _h: f32, g: Option<&Gfx>) {
+        let tb = self.text_box(g);
+        self.map_pts(|p| Pt::new(p.y, w - p.x), tb);
+    }
+
+    /// Scales coordinates by `(sx, sy)` and stroke / text / counter size proportionally.
+    pub fn scale_by(&mut self, sx: f32, sy: f32) {
+        let avg = ((sx + sy) * 0.5).max(0.05);
+        self.width = (self.width * avg).max(1.0);
+        match &mut self.shape {
+            Shape::Pen(pts) | Shape::Highlighter(pts) => pts.iter_mut().for_each(|p| *p = Pt::new(p.x * sx, p.y * sy)),
+            Shape::Line(a, b) | Shape::Arrow(a, b) | Shape::Rect(a, b) | Shape::Ellipse(a, b) | Shape::Pixelate(a, b) => {
+                *a = Pt::new(a.x * sx, a.y * sy);
+                *b = Pt::new(b.x * sx, b.y * sy);
+            }
+            Shape::Text { pos, size, .. } => {
+                *pos = Pt::new(pos.x * sx, pos.y * sy);
+                *size = (*size * avg).max(6.0);
+            }
+            Shape::Counter { center, r, .. } => {
+                *center = Pt::new(center.x * sx, center.y * sy);
+                *r = (*r * avg).max(4.0);
+            }
+        }
+        self.invalidate();
     }
 
     /// Whether `p` is on the annotation, give or take `tol` pixels: on the drawn line of
@@ -441,4 +522,178 @@ fn arrow_geom(g: &Gfx, a: Pt, b: Pt, w: f32) -> Option<ID2D1Geometry> {
         s.EndFigure(D2D1_FIGURE_END_CLOSED);
     })
     .ok()
+}
+
+// ------------------------------------------------------------------ shared editing helpers
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Handle {
+    N,
+    S,
+    E,
+    W,
+    NE,
+    NW,
+    SE,
+    SW,
+}
+
+/// What a style change gives the selected annotation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Restyle {
+    Color,
+    Size,
+}
+
+/// A point of a selected annotation that reshapes it: the ends of a line or arrow, the
+/// corners and sides of a rectangle, ellipse or pixelated area.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Grip {
+    Start,
+    End,
+    Side(Handle),
+}
+
+/// The grips of an annotation and where they are.
+pub fn grips(a: &Annot) -> Vec<(Grip, Pt)> {
+    match &a.shape {
+        Shape::Line(p, q) | Shape::Arrow(p, q) => vec![(Grip::Start, *p), (Grip::End, *q)],
+        Shape::Rect(p, q) | Shape::Ellipse(p, q) | Shape::Pixelate(p, q) => {
+            let r = Rect::from_pts(*p, *q);
+            vec![
+                (Grip::Side(Handle::NW), Pt::new(r.x0, r.y0)),
+                (Grip::Side(Handle::N), Pt::new(r.cx(), r.y0)),
+                (Grip::Side(Handle::NE), Pt::new(r.x1, r.y0)),
+                (Grip::Side(Handle::E), Pt::new(r.x1, r.cy())),
+                (Grip::Side(Handle::SE), Pt::new(r.x1, r.y1)),
+                (Grip::Side(Handle::S), Pt::new(r.cx(), r.y1)),
+                (Grip::Side(Handle::SW), Pt::new(r.x0, r.y1)),
+                (Grip::Side(Handle::W), Pt::new(r.x0, r.cy())),
+            ]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `orig` with grip `grip` dragged by `d` (Shift: lines snap to 45° steps).
+pub fn reshape(orig: &Shape, grip: Grip, d: Pt, shift: bool) -> Shape {
+    let end = |fixed: Pt, moved: Pt| if shift { snap_angle(fixed, moved.add(d)) } else { moved.add(d) };
+    match (orig, grip) {
+        (Shape::Line(a, b), Grip::Start) => Shape::Line(end(*b, *a), *b),
+        (Shape::Line(a, b), Grip::End) => Shape::Line(*a, end(*a, *b)),
+        (Shape::Arrow(a, b), Grip::Start) => Shape::Arrow(end(*b, *a), *b),
+        (Shape::Arrow(a, b), Grip::End) => Shape::Arrow(*a, end(*a, *b)),
+        (Shape::Rect(a, b) | Shape::Ellipse(a, b) | Shape::Pixelate(a, b), Grip::Side(h)) => {
+            let mut r = Rect::from_pts(*a, *b);
+            if matches!(h, Handle::W | Handle::NW | Handle::SW) {
+                r.x0 += d.x;
+            }
+            if matches!(h, Handle::E | Handle::NE | Handle::SE) {
+                r.x1 += d.x;
+            }
+            if matches!(h, Handle::N | Handle::NW | Handle::NE) {
+                r.y0 += d.y;
+            }
+            if matches!(h, Handle::S | Handle::SW | Handle::SE) {
+                r.y1 += d.y;
+            }
+            let (p, q) = (Pt::new(r.x0.min(r.x1), r.y0.min(r.y1)), Pt::new(r.x0.max(r.x1), r.y0.max(r.y1)));
+            match orig {
+                Shape::Rect(..) => Shape::Rect(p, q),
+                Shape::Ellipse(..) => Shape::Ellipse(p, q),
+                _ => Shape::Pixelate(p, q),
+            }
+        }
+        _ => orig.clone(),
+    }
+}
+
+/// Live update of the shape being drawn. Shift constrains angles / proportions.
+pub fn update_shape(shape: &mut Shape, p: Pt, shift: bool) {
+    match shape {
+        Shape::Pen(pts) | Shape::Highlighter(pts) => {
+            if shift {
+                let first = pts[0];
+                pts.clear();
+                pts.push(first);
+                pts.push(p);
+            } else if pts.last().is_none_or(|l| l.dist(p) >= 1.0) {
+                pts.push(p);
+            }
+        }
+        Shape::Line(a, b) | Shape::Arrow(a, b) => {
+            *b = if shift { snap_angle(*a, p) } else { p };
+        }
+        Shape::Rect(a, b) | Shape::Ellipse(a, b) | Shape::Pixelate(a, b) => {
+            *b = if shift { square(*a, p) } else { p };
+        }
+        _ => {}
+    }
+}
+
+pub fn snap_angle(a: Pt, p: Pt) -> Pt {
+    let d = p.sub(a);
+    let len = d.len();
+    let step = std::f32::consts::FRAC_PI_4;
+    let ang = (d.y.atan2(d.x) / step).round() * step;
+    Pt::new(a.x + ang.cos() * len, a.y + ang.sin() * len)
+}
+
+pub fn square(a: Pt, p: Pt) -> Pt {
+    let d = p.sub(a);
+    let m = d.x.abs().max(d.y.abs());
+    Pt::new(a.x + m * d.x.signum(), a.y + m * d.y.signum())
+}
+
+pub fn grip_cursor(g: Grip) -> PCWSTR {
+    match g {
+        Grip::Side(h) => handle_cursor(h),
+        _ => IDC_SIZEALL,
+    }
+}
+
+pub fn handle_cursor(h: Handle) -> PCWSTR {
+    match h {
+        Handle::N | Handle::S => IDC_SIZENS,
+        Handle::E | Handle::W => IDC_SIZEWE,
+        Handle::NW | Handle::SE => IDC_SIZENWSE,
+        Handle::NE | Handle::SW => IDC_SIZENESW,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annot_rotate_and_flip_round_trip() {
+        let mut arrow = Annot::new(Shape::Arrow(Pt::new(10.0, 20.0), Pt::new(70.0, 40.0)), Color::hex(0xFF0000), 4.0);
+        let orig = arrow.summary();
+        arrow.rotate_cw(100.0, 60.0, None);
+        if let Shape::Arrow(a, b) = arrow.shape {
+            assert_eq!(a, Pt::new(40.0, 10.0));
+            assert_eq!(b, Pt::new(20.0, 70.0));
+        } else {
+            panic!("expected arrow");
+        }
+        arrow.rotate_ccw(60.0, 100.0, None);
+        assert_eq!(arrow.summary(), orig);
+        arrow.flip_h(100.0, None);
+        arrow.flip_h(100.0, None);
+        assert_eq!(arrow.summary(), orig);
+        arrow.flip_v(60.0, None);
+        arrow.flip_v(60.0, None);
+        assert_eq!(arrow.summary(), orig);
+    }
+
+    #[test]
+    fn annot_rect_stays_normalized_after_flip_and_rotate() {
+        let mut r = Annot::new(Shape::Pixelate(Pt::new(10.0, 5.0), Pt::new(30.0, 25.0)), Color::hex(0), 2.0);
+        r.flip_h(100.0, None);
+        let Shape::Pixelate(a, b) = r.shape else { panic!() };
+        assert_eq!((a, b), (Pt::new(70.0, 5.0), Pt::new(90.0, 25.0)));
+        r.rotate_cw(100.0, 50.0, None);
+        let Shape::Pixelate(a, b) = r.shape else { panic!() };
+        assert_eq!((a, b), (Pt::new(25.0, 70.0), Pt::new(45.0, 90.0)));
+    }
 }

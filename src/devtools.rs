@@ -68,6 +68,7 @@ fn default_keys() -> crate::overlay::Keys {
     crate::overlay::Keys {
         mode_next: Slot::ModeNext.default_hotkey(),
         snip_record: Slot::SnipRecord.default_hotkey(),
+        edit: Slot::Edit.default_hotkey(),
         tools: crate::annot::TOOLS.map(|t| Slot::Tool(t).default_hotkey()),
     }
 }
@@ -322,7 +323,7 @@ fn scenes(out: &Path, rep: &mut String) -> Result<(), String> {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
         // Default tool letters, except the pen moved to Q.
         let tools = crate::annot::TOOLS.map(|t| crate::hotkey::parse(&if t == Tool::Pen { 'Q' } else { t.key() }.to_string()).ok());
-        ov.set_keys(Keys { mode_next: crate::hotkey::parse("Tab").ok(), snip_record: crate::hotkey::parse("M").ok(), tools });
+        ov.set_keys(Keys { mode_next: crate::hotkey::parse("Tab").ok(), snip_record: crate::hotkey::parse("M").ok(), edit: None, tools });
         ov.dev_msg(&g, WM_KEYDOWN, VK_TAB.0 as usize, probe.x, probe.y);
         if ov.dev_current_mode() != Mode::Window {
             return Err(format!("Tab moved to {:?}, not Window", ov.dev_current_mode()));
@@ -2204,5 +2205,168 @@ fn export_bench_run(out: &Path, rep: &mut String, mp4: bool) -> Result<(), Strin
             save_png(&out.join(format!("{stem}-last.png")), &rgba_to_bgra, gw as u32, gh as u32)?;
         }
     }
+    Ok(())
+}
+
+/// Offscreen visual + functional + 4K performance harness for the Image Editor (`--dev-imgedit`).
+pub fn imgedit_harness(out: &Path) -> i32 {
+    let mut rep = String::new();
+    let code = match imgedit_scenes(out, &mut rep) {
+        Ok(()) => 0,
+        Err(e) => {
+            let _ = writeln!(rep, "FAILED: {e}");
+            1
+        }
+    };
+    let _ = std::fs::create_dir_all(out);
+    let _ = std::fs::write(out.join("report.txt"), &rep);
+    code
+}
+
+fn synth_test_card(w: u32, h: u32) -> crate::imageio::ImageBuf {
+    // Rich asymmetric test card (gradient + left-side accent shapes + checkerboard + corner markers)
+    // so mirroring, rotation, cropping and transparency are immediately obvious visually.
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let o = ((y * w + x) * 4) as usize;
+            let fx = x as f32 / w as f32;
+            let fy = y as f32 / h as f32;
+            let mut r = (36.0 + 180.0 * (1.0 - fx)) as u8;
+            let mut g = (48.0 + 150.0 * fy) as u8;
+            let mut b = (72.0 + 160.0 * fx) as u8;
+            // Left half: bold geometric circles & bars so L->R mirroring is unmistakable
+            let cx = w as f32 * 0.25;
+            let cy = h as f32 * 0.45;
+            let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+            if d < h as f32 * 0.18 {
+                (r, g, b) = (245, 195, 45);
+            } else if d < h as f32 * 0.23 {
+                (r, g, b) = (255, 90, 70);
+            }
+            if x > w / 12 && x < w / 3 && y > h * 3 / 4 && y < h * 7 / 8 {
+                (r, g, b) = (60, 220, 150);
+            }
+            // Right half: diagonal stripes so original right side is distinct from left
+            if x > w / 2 && ((x + y) / 16) % 2 == 0 {
+                r = r.saturating_sub(25);
+                g = g.saturating_sub(25);
+                b = b.saturating_add(30);
+            }
+            px[o] = b;
+            px[o + 1] = g;
+            px[o + 2] = r;
+            px[o + 3] = 255;
+        }
+    }
+    crate::imageio::ImageBuf::from_pbgra(w, h, px)
+}
+
+fn imgedit_scenes(out: &Path, rep: &mut String) -> Result<(), String> {
+    use crate::imageio::{MirrorAxis, MirrorDir, MirrorMode};
+    use crate::imgedit::model::BgFill;
+    use crate::imgedit::ImageEditor;
+    use crate::util::Color;
+
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let g = Gfx::new().map_err(|e| e.to_string())?;
+    let card = synth_test_card(800, 500);
+    let annots = vec![
+        Annot::new(Shape::Arrow(Pt::new(80.0, 90.0), Pt::new(190.0, 195.0)), theme::palette(0), 4.0),
+        Annot::new(Shape::Text { pos: Pt::new(72.0, 52.0), text: "Left side".into(), size: 22.0 }, Color::hex(0xFFFFFF), 2.0),
+        Annot::new(Shape::Counter { center: Pt::new(160.0, 395.0), n: 1, r: 16.0 }, theme::palette(3), 2.0),
+    ];
+
+    // 1. Dark theme with live annotations
+    let mut ed = ImageEditor::dev_new(&g, card.clone(), annots.clone(), 1120, 740, true).map_err(|e| e.to_string())?;
+    let (px, w, h) = ed.dev_frame(&g).map_err(|e| e.to_string())?;
+    save_png(&out.join("1-dark-annots.png"), &px, w, h)?;
+
+    // 2. Mirror mode (Vertical Replace L->R at 50%)
+    ed.dev_enter_mirror(&g, MirrorAxis::Vertical, 400, MirrorDir::Forward, MirrorMode::Replace);
+    let (px, w, h) = ed.dev_frame(&g).map_err(|e| e.to_string())?;
+    save_png(&out.join("2-mirror-replace.png"), &px, w, h)?;
+
+    // 3. Mirror mode (Horizontal Extend T->B at 200px -> 800x400)
+    ed.dev_enter_mirror(&g, MirrorAxis::Horizontal, 200, MirrorDir::Forward, MirrorMode::Extend);
+    let (px, w, h) = ed.dev_frame(&g).map_err(|e| e.to_string())?;
+    save_png(&out.join("3-mirror-extend.png"), &px, w, h)?;
+    ed.dev_apply_mode(&g);
+    if (ed.model.w(), ed.model.h()) != (800, 400) {
+        return Err(format!("mirror extend size mismatch: {}x{}", ed.model.w(), ed.model.h()));
+    }
+    let _ = writeln!(rep, "mirror extend applied: {}x{}", ed.model.w(), ed.model.h());
+
+    // 4. Undo restores 800x500 + live annotations
+    if !ed.model.undo() || (ed.model.w(), ed.model.h()) != (800, 500) || ed.model.annots.len() != 3 {
+        return Err("undo after mirror extend did not restore size + live annotations".into());
+    }
+
+    // 5. Crop + Straighten (12°) + Outward transparent expand
+    ed.dev_enter_crop(&g, Rect::new(-40.0, -30.0, 840.0, 530.0), 12.0, BgFill::Transparent);
+    let (px, w, h) = ed.dev_frame(&g).map_err(|e| e.to_string())?;
+    save_png(&out.join("4-crop-straighten.png"), &px, w, h)?;
+    ed.dev_apply_mode(&g);
+    let baked = ed.dev_bake(&g).map_err(|e| e.to_string())?;
+    if (baked.w, baked.h) != (880, 560) {
+        return Err(format!("outward crop+straighten size mismatch: {}x{}", baked.w, baked.h));
+    }
+    // Corner must be transparent (alpha == 0)
+    if baked.pixels[3] != 0 {
+        return Err(format!("expected transparent corner after outward crop, got alpha={}", baked.pixels[3]));
+    }
+    // Verify auto-RGBA PNG and white-composite JPG export
+    let png_bytes = crate::pngfast::encode_rgba_auto(&baked.pixels, baked.w, baked.h, &|_| {});
+    let dec_png = crate::imageio::decode_bytes(&png_bytes)?;
+    if dec_png.pixels[3] != 0 {
+        return Err("PNG alpha round-trip lost corner transparency".into());
+    }
+    let jpg_bytes = crate::imageio::encode_jpg(&baked.pixels, baked.w, baked.h, [255, 255, 255])?;
+    let dec_jpg = crate::imageio::decode_bytes(&jpg_bytes)?;
+    let (jr, jg, jb, ja) = dec_jpg.pixel_straight(0, 0);
+    if ja != 255 || jr < 245 || jg < 245 || jb < 245 {
+        return Err(format!("JPG transparent corner should be white, got ({jr},{jg},{jb},{ja})"));
+    }
+    let _ = writeln!(rep, "crop+straighten+export OK: png {} KB (alpha preserved), jpg {} KB (white fill)", png_bytes.len() / 1024, jpg_bytes.len() / 1024);
+
+    // 6. Region marquee: duplicate left half, flip H, slide onto right half
+    let mut ed2 = ImageEditor::dev_new(&g, card.clone(), Vec::new(), 1120, 740, true).map_err(|e| e.to_string())?;
+    ed2.dev_enter_region_patch(&g, Rect::xywh(0.0, 0.0, 400.0, 500.0));
+    let (px, w, h) = ed2.dev_frame(&g).map_err(|e| e.to_string())?;
+    save_png(&out.join("5-region-patch.png"), &px, w, h)?;
+    ed2.dev_apply_mode(&g);
+
+    // 7. Light theme + Resize popover
+    let mut ed_light = ImageEditor::dev_new(&g, card.clone(), annots, 1120, 740, false).map_err(|e| e.to_string())?;
+    ed_light.dev_rotate_cw(&g);
+    ed_light.dev_flip_h(&g);
+    ed_light.dev_open_resize();
+    let (px, w, h) = ed_light.dev_frame(&g).map_err(|e| e.to_string())?;
+    save_png(&out.join("6-light-resize.png"), &px, w, h)?;
+    ed_light.dev_resize(&g, 250, 400).map_err(|e| e.to_string())?;
+    if (ed_light.model.w(), ed_light.model.h()) != (250, 400) {
+        return Err("GPU resize failed".into());
+    }
+
+    // 8. 4K (3840x2160) live GPU Mirror drag benchmark (30 frames)
+    let img4k = synth_test_card(3840, 2160);
+    let mut ed4k = ImageEditor::dev_new(&g, img4k, Vec::new(), 1440, 900, true).map_err(|e| e.to_string())?;
+    ed4k.dev_enter_mirror(&g, MirrorAxis::Vertical, 1920, MirrorDir::Forward, MirrorMode::Replace);
+    // Warm up GPU texture + pipeline
+    let _ = ed4k.dev_frame(&g).map_err(|e| e.to_string())?;
+    let mut times = Vec::with_capacity(30);
+    for i in 0..30 {
+        ed4k.dev_set_mirror_pos(1200 + i * 48);
+        let t0 = Instant::now();
+        let _ = ed4k.dev_frame(&g).map_err(|e| e.to_string())?;
+        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    let median = times[times.len() / 2];
+    let p95 = times[(times.len() * 95) / 100];
+    let _ = writeln!(rep, "4K (3840x2160) offscreen Mirror drag + readback (30 frames): median {median:.2} ms, p95 {p95:.2} ms");
     Ok(())
 }

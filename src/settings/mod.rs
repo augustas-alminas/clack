@@ -9,7 +9,7 @@
 pub(crate) mod fluent;
 pub mod model;
 mod recorder;
-mod textbox;
+pub(crate) mod textbox;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -646,6 +646,12 @@ impl SettingsWindow {
                 "Switch snip / record",
                 hk_desc(Slot::SnipRecord, "Switch between snipping and recording, keeping the selected area"),
                 Kind::Hotkey(Slot::SnipRecord),
+            ),
+            Row::new(
+                Icon::Edit,
+                "Open in image editor",
+                hk_desc(Slot::Edit, "Open the selected area in the image editor window"),
+                Kind::Hotkey(Slot::Edit),
             ),
         ];
         let tools = TOOLS.into_iter().map(|t| Row::new(t.icon(), t.label(), hk_desc(Slot::Tool(t), ""), Kind::Hotkey(Slot::Tool(t)))).collect();
