@@ -68,7 +68,7 @@ impl AspectPreset {
             AspectPreset::Square => "1:1",
             AspectPreset::Wide16x9 => "16:9",
             AspectPreset::Std4x3 => "4:3",
-            AspectPreset::Original => "Orig",
+            AspectPreset::Original => "Original",
         }
     }
 
@@ -501,9 +501,8 @@ pub struct Model {
     pub mirror: Option<MirrorState>,
     pub region: RegionState,
     pub resize: Option<ResizePopover>,
-    /// True whenever there are edits since open / last save-or-copy (or fresh unsaved snip).
+    /// True whenever there are edits since open (or a fresh unsaved snip).
     pub dirty: bool,
-    pub exported: bool,
     patch_seq: u64,
 }
 
@@ -534,7 +533,6 @@ impl Model {
             region: RegionState::default(),
             resize: None,
             dirty: unsaved_snip,
-            exported: false,
             patch_seq: 1,
         }
     }
@@ -547,12 +545,13 @@ impl Model {
         self.image.h
     }
 
+    /// A floating patch is the pending step: undo puts it back, redo waits until it lands.
     pub fn can_undo(&self) -> bool {
-        !self.history.is_empty()
+        !self.history.is_empty() || self.region.patch.is_some()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.future.is_empty()
+        !self.future.is_empty() && self.region.patch.is_none()
     }
 
     pub fn next_patch_version(&mut self) -> u64 {
@@ -627,6 +626,12 @@ impl Model {
     }
 
     pub fn undo(&mut self) -> bool {
+        // The lift / paste never pushed history (its pre-state lives in the patch), so undoing
+        // it means putting the patch back rather than popping the step before it.
+        if self.cancel_patch() {
+            self.region.rect = None;
+            return true;
+        }
         let Some(prev) = self.history.pop() else { return false };
         let img_changed = !Arc::ptr_eq(&self.image, &prev.image);
         let cur = Snapshot {
@@ -635,9 +640,7 @@ impl Model {
         };
         self.future.push(cur);
         self.selected = None;
-        self.crop = None;
-        self.mirror = None;
-        self.region = RegionState::default();
+        self.drop_image_modes();
         self.annot_version += 1;
         if img_changed {
             self.image_version += 1;
@@ -647,6 +650,9 @@ impl Model {
     }
 
     pub fn redo(&mut self) -> bool {
+        if self.region.patch.is_some() {
+            return false;
+        }
         let Some(next) = self.future.pop() else { return false };
         let img_changed = !Arc::ptr_eq(&self.image, &next.image);
         let cur = Snapshot {
@@ -655,15 +661,25 @@ impl Model {
         };
         self.history.push(cur);
         self.selected = None;
-        self.crop = None;
-        self.mirror = None;
-        self.region = RegionState::default();
+        self.drop_image_modes();
         self.annot_version += 1;
         if img_changed {
             self.image_version += 1;
         }
         self.dirty = true;
         true
+    }
+
+    /// Undo / redo swap the document under any open Crop / Mirror / Region state, so it goes,
+    /// and a Crop or Mirror tool with nothing left to show falls back to Select.
+    fn drop_image_modes(&mut self) {
+        self.crop = None;
+        self.mirror = None;
+        let fill = self.region.fill;
+        self.region = RegionState { fill, ..RegionState::default() };
+        if matches!(self.tool, ModeTool::Crop | ModeTool::Mirror) {
+            self.tool = ModeTool::Annot(Tool::Select);
+        }
     }
 
     // ------------------------------------------------------------------ whole-image transforms
@@ -762,6 +778,14 @@ impl Model {
         self.annot_version += 1;
     }
 
+    /// Replaces the pixels as one undo step and keeps annotations live (region clear / stamp).
+    pub fn commit_pixels(&mut self, pixels: ImageBuf, before: Snapshot) {
+        self.push_snapshot(before);
+        self.image = Arc::new(pixels);
+        self.selected = None;
+        self.image_version += 1;
+    }
+
     /// Commits a split-mirror operation directly on `base` (already including any baked annotations).
     pub fn apply_mirror_on(&mut self, base: &ImageBuf, m: &MirrorState, before: Snapshot) {
         let out = base.split_mirror(m.axis, m.pos, m.dir, m.mode);
@@ -770,38 +794,34 @@ impl Model {
 
     // ------------------------------------------------------------------ region marquee helpers
 
-    /// Lifts or duplicates the selected region into a floating patch.
-    /// `baked` is the current image (with annotations flattened if any existed).
-    pub fn lift_region(&mut self, baked: Arc<ImageBuf>, duplicate: bool) -> bool {
+    /// Lifts or duplicates the selected pixels into a floating patch. Annotations are a live
+    /// layer above the pixels and stay where they are.
+    pub fn lift_region(&mut self, duplicate: bool) -> bool {
         let Some(sel) = self.region.rect else { return false };
         let r = sel.round();
-        let img_bounds = Rect::xywh(0.0, 0.0, baked.w as f32, baked.h as f32);
+        let img_bounds = Rect::xywh(0.0, 0.0, self.w() as f32, self.h() as f32);
         let Some(clipped) = r.intersect(&img_bounds) else { return false };
         let (x, y) = (clipped.x0 as i32, clipped.y0 as i32);
         let (rw, rh) = (clipped.w() as u32, clipped.h() as u32);
         if rw == 0 || rh == 0 {
             return false;
         }
-        let patch_px = Arc::new(baked.extract_region(x, y, rw, rh));
+        let patch_px = Arc::new(self.image.extract_region(x, y, rw, rh));
         let orig_image = self.image.clone();
         let orig_annots = self.annots.clone();
         let lifted_base = if duplicate {
             None
         } else {
-            Some(Arc::new(baked.clear_region(x, y, rw, rh, self.region.fill.color())))
+            Some(Arc::new(self.image.clear_region(x, y, rw, rh, self.region.fill.color())))
         };
         let ver = self.next_patch_version();
         if let Some(lb) = &lifted_base {
             self.image = lb.clone();
-            self.annots.clear();
             self.image_version += 1;
-            self.annot_version += 1;
-        } else if !self.annots.is_empty() {
-            self.image = baked;
-            self.annots.clear();
-            self.image_version += 1;
-            self.annot_version += 1;
         }
+        // A new edit branch: what was undone can no longer be redone on top of it.
+        self.future.clear();
+        self.selected = None;
         self.region.patch = Some(FloatingPatch {
             pixels: patch_px,
             rect: clipped,
@@ -813,8 +833,9 @@ impl Model {
         true
     }
 
-    /// Inserts an external pasted image as a centered floating patch in Region mode.
-    pub fn paste_patch(&mut self, patch_img: ImageBuf, baked: Arc<ImageBuf>) {
+    /// Inserts an external pasted image as a centered floating patch in Region mode, under the
+    /// live annotations.
+    pub fn paste_patch(&mut self, patch_img: ImageBuf) {
         let orig_image = self.image.clone();
         let orig_annots = self.annots.clone();
         let pw = patch_img.w as f32;
@@ -823,12 +844,7 @@ impl Model {
         let y0 = ((self.h() as f32 - ph) * 0.5).round();
         let rect = Rect::xywh(x0, y0, pw, ph);
         let ver = self.next_patch_version();
-        if !self.annots.is_empty() {
-            self.image = baked;
-            self.annots.clear();
-            self.image_version += 1;
-            self.annot_version += 1;
-        }
+        self.future.clear();
         self.tool = ModeTool::Region;
         self.crop = None;
         self.mirror = None;
@@ -874,7 +890,21 @@ impl Model {
         let stamped = self.image.stamp_over(&p.pixels, r.x0 as i32, r.y0 as i32, dw, dh);
         let before = Snapshot { image: p.orig_image, annots: p.orig_annots };
         self.region.rect = None;
-        self.commit_baked(stamped, before);
+        self.commit_pixels(stamped, before);
+        true
+    }
+
+    /// Clears the selected pixels to the region fill as one undo step; annotations stay live.
+    pub fn clear_selection(&mut self) -> bool {
+        let Some(r) = self.region.rect.take() else { return false };
+        let r = r.round();
+        let (w, h) = (r.w() as u32, r.h() as u32);
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let cleared = self.image.clear_region(r.x0 as i32, r.y0 as i32, w, h, self.region.fill.color());
+        let before = Snapshot { image: self.image.clone(), annots: self.annots.clone() };
+        self.commit_pixels(cleared, before);
         true
     }
 
@@ -883,6 +913,7 @@ impl Model {
         let Some(p) = self.region.patch.take() else { return false };
         self.image = p.orig_image;
         self.annots = p.orig_annots;
+        self.region.rect = None;
         self.image_version += 1;
         self.annot_version += 1;
         true
@@ -963,7 +994,7 @@ impl Model {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum PatchOp {
     FlipH,
     FlipV,
@@ -1037,8 +1068,7 @@ mod tests {
     fn region_duplicate_flip_and_stamp() {
         let mut m = Model::new(sample(40, 20), Vec::new(), &UiState::default(), true);
         m.region.rect = Some(Rect::xywh(0.0, 0.0, 20.0, 20.0));
-        let base = m.image.clone();
-        assert!(m.lift_region(base, true));
+        assert!(m.lift_region(true));
         assert!(m.transform_patch(PatchOp::FlipH));
         let orig = m.region.patch.as_ref().unwrap().rect;
         m.move_patch(orig, 20.0, 0.0, 4.0, true);
@@ -1050,6 +1080,46 @@ mod tests {
         assert!(m.undo());
         let (_, _, b_orig, _) = m.image.pixel_straight(39, 0);
         assert_eq!(b_orig, 39);
+    }
+
+    #[test]
+    fn region_lift_paste_and_clear_keep_annotations_live() {
+        let arrow = Annot::new(Shape::Arrow(Pt::new(2.0, 2.0), Pt::new(30.0, 10.0)), Color::hex(0xFF0000), 4.0);
+        let mut m = Model::new(sample(40, 20), vec![arrow.clone()], &UiState::default(), true);
+        m.region.rect = Some(Rect::xywh(0.0, 0.0, 10.0, 10.0));
+        assert!(m.lift_region(false));
+        assert_eq!(m.annots.len(), 1);
+        assert!(m.stamp_patch());
+        assert_eq!(m.annots[0].summary(), arrow.summary());
+
+        m.paste_patch(sample(8, 8));
+        assert_eq!(m.annots.len(), 1);
+        assert!(m.stamp_patch());
+
+        m.region.rect = Some(Rect::xywh(20.0, 0.0, 10.0, 10.0));
+        assert!(m.clear_selection());
+        assert_eq!(m.annots.len(), 1);
+        assert_eq!(m.image.pixel_straight(25, 5).3, 0);
+    }
+
+    #[test]
+    fn undo_while_patch_floats_puts_it_back() {
+        let mut m = Model::new(sample(40, 20), Vec::new(), &UiState::default(), true);
+        m.flip_h(None);
+        let flipped = m.image.clone();
+        m.region.rect = Some(Rect::xywh(0.0, 0.0, 10.0, 10.0));
+        assert!(m.lift_region(false));
+        assert!(m.can_undo());
+        assert!(!m.can_redo());
+        assert!(m.undo());
+        // Back to the flipped image, not the step before it, and nothing half-done to redo.
+        assert!(Arc::ptr_eq(&m.image, &flipped));
+        assert!(m.region.patch.is_none() && m.region.rect.is_none());
+        assert!(!m.can_redo());
+        assert!(m.undo());
+        assert!(!Arc::ptr_eq(&m.image, &flipped));
+        assert!(m.redo());
+        assert!(Arc::ptr_eq(&m.image, &flipped));
     }
 
     #[test]

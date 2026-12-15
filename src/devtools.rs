@@ -2305,6 +2305,28 @@ fn imgedit_scenes(out: &Path, rep: &mut String) -> Result<(), String> {
         return Err("undo after mirror extend did not restore size + live annotations".into());
     }
 
+    // 4b. Extend drag: the kept side stays put on screen, so the axis follows the pointer.
+    ed.dev_enter_mirror(&g, MirrorAxis::Vertical, 400, MirrorDir::Forward, MirrorMode::Extend);
+    let ax0 = ed.dev_mirror_axis_x(&g).ok_or("no mirror axis")?;
+    ed.dev_drag_mirror_to(300);
+    let ax1 = ed.dev_mirror_axis_x(&g).ok_or("no mirror axis")?;
+    let want = -100.0 * ed.model.camera.zoom;
+    if ((ax1 - ax0) - want).abs() > 1.5 {
+        return Err(format!("extend drag: axis moved {:.1} px, pointer moved {want:.1} px", ax1 - ax0));
+    }
+    let _ = writeln!(rep, "mirror extend drag: axis follows pointer ({:.1} px for {want:.1} px)", ax1 - ax0);
+
+    // 4c. Leaving a mode by picking another tool applies it; one undo takes it back.
+    ed.dev_pick_select(&g);
+    if (ed.model.w(), ed.model.h()) != (600, 500) || ed.model.mirror.is_some() {
+        return Err(format!("picking Select did not apply the mirror: {}x{}", ed.model.w(), ed.model.h()));
+    }
+    ed.dev_undo(&g);
+    if (ed.model.w(), ed.model.h()) != (800, 500) || ed.model.annots.len() != 3 {
+        return Err("undo after commit-on-leave did not restore size + live annotations".into());
+    }
+    let _ = writeln!(rep, "commit on leave: mirror applied by tool switch, undone in one step");
+
     // 5. Crop + Straighten (12°) + Outward transparent expand
     ed.dev_enter_crop(&g, Rect::new(-40.0, -30.0, 840.0, 530.0), 12.0, BgFill::Transparent);
     let (px, w, h) = ed.dev_frame(&g).map_err(|e| e.to_string())?;
@@ -2333,11 +2355,15 @@ fn imgedit_scenes(out: &Path, rep: &mut String) -> Result<(), String> {
     let _ = writeln!(rep, "crop+straighten+export OK: png {} KB (alpha preserved), jpg {} KB (white fill)", png_bytes.len() / 1024, jpg_bytes.len() / 1024);
 
     // 6. Region marquee: duplicate left half, flip H, slide onto right half
-    let mut ed2 = ImageEditor::dev_new(&g, card.clone(), Vec::new(), 1120, 740, true).map_err(|e| e.to_string())?;
+    let mut ed2 = ImageEditor::dev_new(&g, card.clone(), annots.clone(), 1120, 740, true).map_err(|e| e.to_string())?;
     ed2.dev_enter_region_patch(&g, Rect::xywh(0.0, 0.0, 400.0, 500.0));
     let (px, w, h) = ed2.dev_frame(&g).map_err(|e| e.to_string())?;
     save_png(&out.join("5-region-patch.png"), &px, w, h)?;
     ed2.dev_apply_mode(&g);
+    if ed2.model.annots.len() != 3 {
+        return Err(format!("region stamp flattened annotations: {} left live", ed2.model.annots.len()));
+    }
+    let _ = writeln!(rep, "region duplicate + stamp: annotations stay live");
 
     // 7. Light theme + Resize popover
     let mut ed_light = ImageEditor::dev_new(&g, card.clone(), annots, 1120, 740, false).map_err(|e| e.to_string())?;

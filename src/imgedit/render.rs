@@ -1,5 +1,5 @@
-//! Layout and Direct2D rendering for the Image Editor window: top annotation bar, 44 px left
-//! image rail, dark canvas well with GPU checkerboard / pixel grid / live Mirror & Crop /
+//! Layout and Direct2D rendering for the Image Editor window: top annotation bar, 52 px left
+//! image rail (canvas modes, whole-image rotate / flip), dark canvas well with GPU checkerboard / pixel grid / live Mirror & Crop /
 //! Region previews / live annotations / eyedropper loupe, contextual floating pill, Style &
 //! Resize popovers, bottom bar, tooltips, and discard confirmation dialog.
 
@@ -16,7 +16,7 @@ use crate::settings::fluent::{self, State, Theme};
 use crate::theme as ov_theme;
 use crate::util::{Color, Pt, Rect};
 
-use super::model::{BgFill, Format, MirrorState, ModeTool, ResizeField, ASPECT_PRESETS};
+use super::model::{BgFill, Format, MirrorState, ModeTool, PatchOp, ResizeField, ASPECT_PRESETS};
 use super::{Btn, Drag, ImageEditor, Popover};
 
 pub(super) const TOP_H: f32 = 48.0;
@@ -32,9 +32,18 @@ pub(super) struct Layout {
     pub pill: Option<Rect>,
     pub pill_items: Vec<(Btn, Rect)>,
     pub pill_slider: Option<Rect>,
+    /// Frames of the segmented choices inside the pill (drawn like PNG | JPG).
+    pub pill_tracks: Vec<Rect>,
     pub popover: Option<Rect>,
     pub pop_items: Vec<(Btn, Rect)>,
     pub dialog: Option<(Rect, Rect, Rect)>,
+}
+
+pub(super) struct Pill {
+    rect: Option<Rect>,
+    items: Vec<(Btn, Rect)>,
+    slider: Option<Rect>,
+    tracks: Vec<Rect>,
 }
 
 /// Annotation tools shown on the editor's top bar (all overlay tools except Crop, which lives
@@ -102,7 +111,7 @@ impl ImageEditor {
         cx += sep_w + gap;
         items.push((Btn::Style, Rect::xywh(cx, ty, btn, btn)));
 
-        // --- Left rail (image modes, instant 1-click transforms, resize) ---
+        // --- Left rail (canvas modes, then whole-image rotate / flip) ---
         let rx = (left_rail.cx() - btn * 0.5).round();
         let mut ry = (left_rail.y0 + 8.0 * s).round();
         for b in [Btn::Crop, Btn::Mirror, Btn::Region] {
@@ -112,14 +121,12 @@ impl ImageEditor {
         let sy = (ry + 5.0 * s).round() + 0.5;
         seps.push((Pt::new(rx + 6.0 * s, sy), Pt::new(rx + btn - 6.0 * s, sy)));
         ry += (11.0 * s).round();
+        // Rotate / flip here always act on the whole image (the Region pill has its own).
+        // Resize lives on the dimension pill in the bottom bar, where its popover opens.
         for b in [Btn::RotCcw, Btn::RotCw, Btn::FlipH, Btn::FlipV] {
             items.push((b, Rect::xywh(rx, ry, btn, btn)));
             ry += btn + gap;
         }
-        let sy = (ry + 5.0 * s).round() + 0.5;
-        seps.push((Pt::new(rx + 6.0 * s, sy), Pt::new(rx + btn - 6.0 * s, sy)));
-        ry += (11.0 * s).round();
-        items.push((Btn::Resize, Rect::xywh(rx, ry, btn, btn)));
 
         // --- Bottom bar (exact Clack recording-editor proportions & spacing) ---
         let ch = (32.0 * s).round();
@@ -175,7 +182,7 @@ impl ImageEditor {
         items.push((Btn::Undo, Rect::xywh(rx_r, by, ur, ch)));
 
         // --- Contextual floating pill inside well ---
-        let (pill, pill_items, pill_slider) = self.layout_pill(g, well, s);
+        let Pill { rect: pill, items: pill_items, slider: pill_slider, tracks: pill_tracks } = self.layout_pill(g, well, s);
 
         // --- Active popover (Style or Resize) ---
         let (popover, pop_items) = self.layout_popover(g, &items, s, w, h);
@@ -201,48 +208,64 @@ impl ImageEditor {
             pill,
             pill_items,
             pill_slider,
+            pill_tracks,
             popover,
             pop_items,
             dialog,
         }
     }
 
-    fn layout_pill(&self, g: &Gfx, well: Rect, s: f32) -> (Option<Rect>, Vec<(Btn, Rect)>, Option<Rect>) {
+    /// Screen rect of what the active mode edits (mirror output, crop box, region), whose edges
+    /// and handles the pill must leave free.
+    fn pill_focus(&self, well: Rect) -> Option<Rect> {
+        if let Some(m) = &self.model.mirror {
+            let (ow, oh) = m.out_size(self.model.w(), self.model.h());
+            return Some(self.model.camera.image_rect(well, ow, oh));
+        }
+        if let Some(c) = &self.model.crop {
+            return Some(self.rect_to_screen(well, c.rect));
+        }
+        let r = self.model.region.patch.as_ref().map(|p| p.rect).or(self.model.region.rect)?;
+        Some(self.rect_to_screen(well, r))
+    }
+
+    fn layout_pill(&self, g: &Gfx, well: Rect, s: f32) -> Pill {
         let pad = (6.0 * s).round();
         let bh = (30.0 * s).round();
         let gap = (4.0 * s).round();
         let sep = (10.0 * s).round();
+        let inset = (2.0 * s).round();
         let tw = |label: &str| (g.measure(label, 12.5 * s, W_SEMIBOLD).0 + 18.0 * s).round();
 
         enum P {
             B(Btn, f32),
+            /// One segmented choice: a framed track with its options inset, like PNG | JPG.
+            Seg(Vec<(Btn, f32)>),
             Slider(f32),
             Sep,
         }
         let mut seq: Vec<P> = Vec::new();
 
-        if let Some(m) = &self.model.mirror {
-            seq.push(P::B(Btn::MirrorAxis(MirrorAxis::Vertical), tw("Vertical")));
-            seq.push(P::B(Btn::MirrorAxis(MirrorAxis::Horizontal), tw("Horiz")));
+        if self.model.mirror.is_some() {
+            let sides = [
+                (MirrorAxis::Vertical, MirrorDir::Forward),
+                (MirrorAxis::Vertical, MirrorDir::Reverse),
+                (MirrorAxis::Horizontal, MirrorDir::Forward),
+                (MirrorAxis::Horizontal, MirrorDir::Reverse),
+            ];
+            seq.push(P::Seg(sides.iter().map(|&(a, d)| (Btn::MirrorSide(a, d), tw(mirror_side_label(a, d)))).collect()));
             seq.push(P::Sep);
-            let (fwd, rev) = match m.axis {
-                MirrorAxis::Vertical => ("L → R", "R → L"),
-                MirrorAxis::Horizontal => ("T → B", "B → T"),
-            };
-            seq.push(P::B(Btn::MirrorDir(MirrorDir::Forward), tw(fwd)));
-            seq.push(P::B(Btn::MirrorDir(MirrorDir::Reverse), tw(rev)));
-            seq.push(P::Sep);
-            seq.push(P::B(Btn::MirrorMode(MirrorMode::Replace), tw("Replace")));
-            seq.push(P::B(Btn::MirrorMode(MirrorMode::Extend), tw("Extend")));
+            seq.push(P::Seg(vec![
+                (Btn::MirrorMode(MirrorMode::Replace), tw("Replace")),
+                (Btn::MirrorMode(MirrorMode::Extend), tw("Extend")),
+            ]));
             seq.push(P::Sep);
             seq.push(P::B(Btn::ModeCancel, tw("Cancel")));
             seq.push(P::B(Btn::ModeApply, tw("Apply")));
         } else if let Some(c) = &self.model.crop {
-            for p in ASPECT_PRESETS {
-                seq.push(P::B(Btn::CropAspect(p), tw(p.label())));
-            }
+            seq.push(P::Seg(ASPECT_PRESETS.iter().map(|&p| (Btn::CropAspect(p), tw(p.label()))).collect()));
             seq.push(P::Sep);
-            seq.push(P::Slider((126.0 * s).round()));
+            seq.push(P::Slider((112.0 * s).round()));
             if c.exposes_background(self.model.w(), self.model.h()) {
                 seq.push(P::Sep);
                 let sw = (24.0 * s).round();
@@ -256,58 +279,71 @@ impl ImageEditor {
             seq.push(P::B(Btn::ModeApply, tw("Apply")));
         } else if self.model.tool == ModeTool::Region && (self.model.region.rect.is_some() || self.model.region.patch.is_some()) {
             let ib = (30.0 * s).round();
-            seq.push(P::B(Btn::FlipH, ib));
-            seq.push(P::B(Btn::FlipV, ib));
-            seq.push(P::B(Btn::RotCcw, ib));
-            seq.push(P::B(Btn::RotCw, ib));
+            for op in [PatchOp::FlipH, PatchOp::FlipV, PatchOp::RotateCcw, PatchOp::RotateCw] {
+                seq.push(P::B(Btn::Patch(op), ib));
+            }
             seq.push(P::Sep);
             seq.push(P::B(Btn::RegionDup, tw("Duplicate")));
             seq.push(P::B(Btn::RegionClear, tw("Clear")));
             if self.model.region.patch.is_some() {
                 seq.push(P::Sep);
                 seq.push(P::B(Btn::ModeCancel, tw("Cancel")));
-                seq.push(P::B(Btn::ModeApply, tw("Stamp")));
+                seq.push(P::B(Btn::ModeApply, tw("Apply")));
             }
         } else {
-            return (None, Vec::new(), None);
+            return Pill { rect: None, items: Vec::new(), slider: None, tracks: Vec::new() };
         }
 
-        let mut total = pad * 2.0;
-        for (i, e) in seq.iter().enumerate() {
-            total += match e {
-                P::B(_, w) | P::Slider(w) => *w,
-                P::Sep => sep,
-            };
-            if i + 1 < seq.len() {
-                total += gap;
-            }
-        }
+        let width = |e: &P| match e {
+            P::B(_, w) | P::Slider(w) => *w,
+            P::Seg(segs) => segs.iter().map(|(_, w)| w).sum::<f32>() + inset * 2.0,
+            P::Sep => sep,
+        };
+        let total = pad * 2.0 + seq.iter().map(width).sum::<f32>() + gap * (seq.len().saturating_sub(1)) as f32;
         let ph = bh + pad * 2.0;
-        let pr = Rect::xywh((well.cx() - total * 0.5).round(), (well.y1 - ph - 12.0 * s).round(), total, ph)
-            .clamp_into(&well.inflate(-6.0 * s));
+        // Docked at the bottom of the well. When that would cover what is being edited (an
+        // expanded crop box, a region at the bottom edge, with a margin to grab its handles),
+        // the top; when both would, inside the box just above its bottom edge, so the edge and
+        // its handles stay free.
+        let area = well.inflate(-6.0 * s);
+        let at = |y: f32| Rect::xywh((well.cx() - total * 0.5).round(), y.round(), total, ph).clamp_into(&area);
+        let bottom = at(well.y1 - ph - 12.0 * s);
+        let top = at(well.y0 + 12.0 * s);
+        let grab = 10.0 * s;
+        let clear = |r: &Rect, f: &Rect| r.intersect(&f.inflate(grab)).is_none();
+        let pr = match self.pill_focus(well) {
+            Some(f) if !clear(&bottom, &f) && clear(&top, &f) => top,
+            Some(f) if !clear(&bottom, &f) => at((f.y1 - grab - 4.0 * s - ph).min(bottom.y0)),
+            _ => bottom,
+        };
 
-        let mut out = Vec::new();
+        let mut items = Vec::new();
+        let mut tracks = Vec::new();
         let mut slider = None;
         let mut cx = pr.x0 + pad;
         let cy = pr.y0 + pad;
         for e in seq {
+            let w = width(&e);
             match e {
-                P::B(b, w) => {
-                    out.push((b, Rect::xywh(cx, cy, w, bh)));
-                    cx += w + gap;
+                P::B(b, w) => items.push((b, Rect::xywh(cx, cy, w, bh))),
+                P::Seg(segs) => {
+                    tracks.push(Rect::xywh(cx, cy, w, bh));
+                    let mut sx = cx + inset;
+                    for (b, sw) in segs {
+                        items.push((b, Rect::xywh(sx, cy + inset, sw, bh - inset * 2.0)));
+                        sx += sw;
+                    }
                 }
                 P::Slider(w) => {
                     let sr = Rect::xywh(cx, cy, w, bh);
                     slider = Some(sr);
-                    out.push((Btn::CropAngle, sr));
-                    cx += w + gap;
+                    items.push((Btn::CropAngle, sr));
                 }
-                P::Sep => {
-                    cx += sep + gap;
-                }
+                P::Sep => {}
             }
+            cx += w + gap;
         }
-        (Some(pr), out, slider)
+        Pill { rect: Some(pr), items, slider, tracks }
     }
 
     fn layout_popover(&self, g: &Gfx, items: &[(Btn, Rect)], s: f32, win_w: f32, win_h: f32) -> (Option<Rect>, Vec<(Btn, Rect)>) {
@@ -469,6 +505,12 @@ impl ImageEditor {
             }
         }
 
+        // A floating Region patch belongs to the pixels: it sits under the live annotations,
+        // exactly where stamping puts it.
+        if self.model.tool == ModeTool::Region {
+            self.draw_patch_pixels(g, img_r, interp);
+        }
+
         // Live vector annotations rendered in image pixel coordinates via a single GPU transform.
         let img_xform = Matrix3x2::scale(zoom, zoom) * Matrix3x2::translation(img_r.x0, img_r.y0);
         g.push_clip(img_r);
@@ -501,7 +543,7 @@ impl ImageEditor {
 
         // Region Marquee & Floating Patch
         if self.model.tool == ModeTool::Region {
-            self.draw_region_overlay(g, l.well, iw, ih, interp, s);
+            self.draw_region_overlay(g, l.well, iw, ih, s);
         }
 
         // Live Eyedropper loupe
@@ -776,7 +818,17 @@ impl ImageEditor {
         g.text(&label, br, 12.0 * s, W_SEMIBOLD, ov_theme::TEXT, Align::Center);
     }
 
-    fn draw_region_overlay(&self, g: &Gfx, well: Rect, iw: u32, ih: u32, interp: D2D1_INTERPOLATION_MODE, s: f32) {
+    fn draw_patch_pixels(&self, g: &Gfx, img_r: Rect, interp: D2D1_INTERPOLATION_MODE) {
+        let (Some(p), Some((_, pbmp))) = (&self.model.region.patch, &self.gpu_patch) else { return };
+        let zoom = self.model.camera.zoom;
+        let pr = Rect::new(img_r.x0 + p.rect.x0 * zoom, img_r.y0 + p.rect.y0 * zoom, img_r.x0 + p.rect.x1 * zoom, img_r.y0 + p.rect.y1 * zoom);
+        let src = D2D_RECT_F { left: 0.0, top: 0.0, right: p.pixels.w as f32, bottom: p.pixels.h as f32 };
+        unsafe {
+            g.ctx.DrawBitmap(pbmp, Some(&pr.d2d()), 1.0, interp, Some(&src), None);
+        }
+    }
+
+    fn draw_region_overlay(&self, g: &Gfx, well: Rect, iw: u32, ih: u32, s: f32) {
         let zoom = self.model.camera.zoom;
         let img_r = self.model.camera.image_rect(well, iw, ih);
 
@@ -787,12 +839,6 @@ impl ImageEditor {
                 img_r.x0 + p.rect.x1 * zoom,
                 img_r.y0 + p.rect.y1 * zoom,
             );
-            if let Some((_, pbmp)) = &self.gpu_patch {
-                let src = D2D_RECT_F { left: 0.0, top: 0.0, right: p.pixels.w as f32, bottom: p.pixels.h as f32 };
-                unsafe {
-                    g.ctx.DrawBitmap(pbmp, Some(&pr.d2d()), 1.0, interp, Some(&src), None);
-                }
-            }
             g.stroke_rect(pr.inflate(0.5), 1.0, Color::hexa(0, 0.45));
             g.stroke_rect_dashed(pr, 1.5, self.theme.accent);
             draw_box_handles(g, pr, s, self.theme.accent);
@@ -955,17 +1001,8 @@ impl ImageEditor {
                 }
                 Btn::FmtPng | Btn::FmtJpg => {
                     let on = (*b == Btn::FmtPng) == (self.model.format == Format::Png);
-                    if on {
-                        g.fill_rrect(*r, 3.0 * s, t.accent);
-                    } else if pressed {
-                        g.fill_rrect(*r, 3.0 * s, t.subtle_pressed);
-                    } else if hovered {
-                        g.fill_rrect(*r, 3.0 * s, t.subtle_hover);
-                    }
-                    let fg = if on { t.on_accent } else { t.text };
-                    let weight = if on { W_SEMIBOLD } else { W_REGULAR };
                     let label = if *b == Btn::FmtPng { "PNG" } else { "JPG" };
-                    g.text(label, *r, 14.0 * s, weight, fg, Align::Center);
+                    segment(g, t, *r, label, on, st, 14.0 * s, s);
                     continue;
                 }
                 Btn::DimPill => {
@@ -1055,9 +1092,34 @@ impl ImageEditor {
     fn draw_pill(&self, g: &Gfx, l: &Layout, t: &Theme, pr: Rect, s: f32) {
         draw_flyout(g, t, pr, 8.0 * s, s);
         let rad = fluent::RADIUS * s;
+        for tr in &l.pill_tracks {
+            fluent::control_frame(g, t, *tr, State { hover: false, pressed: false }, s);
+        }
         for (b, r) in &l.pill_items {
             let hovered = self.hover == Some(*b);
             let pressed = self.pressed == Some(*b) && hovered;
+            let st = State { hover: hovered, pressed };
+
+            // Segmented choices: the chosen option is accent-filled, as in PNG | JPG.
+            let seg = match *b {
+                Btn::MirrorSide(a, d) => {
+                    Some((mirror_side_label(a, d), self.model.mirror.as_ref().is_some_and(|m| m.axis == a && m.dir == d)))
+                }
+                Btn::MirrorMode(md) => Some((
+                    if md == MirrorMode::Replace { "Replace" } else { "Extend" },
+                    self.model.mirror.as_ref().is_some_and(|m| m.mode == md),
+                )),
+                Btn::CropAspect(ap) => Some((ap.label(), self.model.crop.as_ref().is_some_and(|c| c.aspect == ap))),
+                _ => None,
+            };
+            if let Some((label, on)) = seg {
+                segment(g, t, *r, label, on, st, 12.5 * s, s);
+                continue;
+            }
+            if *b == Btn::ModeApply {
+                accent_button(g, t, *r, "Apply", st, s);
+                continue;
+            }
 
             if *b == Btn::CropAngle {
                 if let Some(c) = &self.model.crop {
@@ -1097,51 +1159,27 @@ impl ImageEditor {
                 continue;
             }
 
-            let active = match b {
-                Btn::MirrorAxis(a) => self.model.mirror.as_ref().is_some_and(|m| m.axis == *a),
-                Btn::MirrorDir(d) => self.model.mirror.as_ref().is_some_and(|m| m.dir == *d),
-                Btn::MirrorMode(md) => self.model.mirror.as_ref().is_some_and(|m| m.mode == *md),
-                Btn::CropAspect(ap) => self.model.crop.as_ref().is_some_and(|c| c.aspect == *ap),
-                Btn::ModeApply => true,
-                _ => false,
-            };
-
-            if active {
-                g.fill_rrect(*r, rad, if pressed { t.accent_pressed } else if hovered { t.accent_hover } else { t.accent });
-            } else if pressed {
+            // Everything else is a subtle (borderless) button.
+            if pressed {
                 g.fill_rrect(*r, rad, t.subtle_pressed);
             } else if hovered {
                 g.fill_rrect(*r, rad, t.subtle_hover);
             }
-            let fg = if active { t.on_accent } else { t.text };
+            let fg = t.text;
             match b {
-                Btn::FlipH => g.icon(Icon::FlipH, r.center(), 17.0 * s, fg),
-                Btn::FlipV => g.icon(Icon::FlipV, r.center(), 17.0 * s, fg),
-                Btn::RotCcw => g.icon(Icon::RotateCcw, r.center(), 17.0 * s, fg),
-                Btn::RotCw => g.icon(Icon::RotateCw, r.center(), 17.0 * s, fg),
-                Btn::MirrorAxis(MirrorAxis::Vertical) => g.text("Vertical", *r, 12.5 * s, W_SEMIBOLD, fg, Align::Center),
-                Btn::MirrorAxis(MirrorAxis::Horizontal) => g.text("Horiz", *r, 12.5 * s, W_SEMIBOLD, fg, Align::Center),
-                Btn::MirrorDir(d) => {
-                    let vert = self.model.mirror.as_ref().is_some_and(|m| m.axis == MirrorAxis::Vertical);
-                    let lbl = match (vert, d) {
-                        (true, MirrorDir::Forward) => "L → R",
-                        (true, MirrorDir::Reverse) => "R → L",
-                        (false, MirrorDir::Forward) => "T → B",
-                        (false, MirrorDir::Reverse) => "B → T",
+                Btn::Patch(op) => {
+                    let icon = match op {
+                        PatchOp::FlipH => Icon::FlipH,
+                        PatchOp::FlipV => Icon::FlipV,
+                        PatchOp::RotateCcw => Icon::RotateCcw,
+                        PatchOp::RotateCw => Icon::RotateCw,
                     };
-                    g.text(lbl, *r, 12.5 * s, W_SEMIBOLD, fg, Align::Center);
+                    g.icon(icon, r.center(), 17.0 * s, fg);
                 }
-                Btn::MirrorMode(MirrorMode::Replace) => g.text("Replace", *r, 12.5 * s, W_SEMIBOLD, fg, Align::Center),
-                Btn::MirrorMode(MirrorMode::Extend) => g.text("Extend", *r, 12.5 * s, W_SEMIBOLD, fg, Align::Center),
-                Btn::CropAspect(p) => g.text(p.label(), *r, 12.5 * s, W_SEMIBOLD, fg, Align::Center),
                 Btn::CropReset => g.text("Reset", *r, 12.5 * s, W_SEMIBOLD, fg, Align::Center),
                 Btn::RegionDup => g.text("Duplicate", *r, 12.5 * s, W_SEMIBOLD, fg, Align::Center),
                 Btn::RegionClear => g.text("Clear", *r, 12.5 * s, W_SEMIBOLD, fg, Align::Center),
                 Btn::ModeCancel => g.text("Cancel", *r, 12.5 * s, W_SEMIBOLD, fg, Align::Center),
-                Btn::ModeApply => {
-                    let lbl = if self.model.tool == ModeTool::Region { "Stamp" } else { "Apply" };
-                    g.text(lbl, *r, 12.5 * s, W_SEMIBOLD, fg, Align::Center);
-                }
                 _ => {}
             }
         }
@@ -1296,6 +1334,31 @@ impl ImageEditor {
     }
 }
 
+/// One option of a segmented choice (PNG | JPG, aspect presets, mirror sides): accent-filled
+/// when chosen, subtle hover otherwise. `r` is already inset in its `control_frame` track.
+#[allow(clippy::too_many_arguments)]
+fn segment(g: &Gfx, t: &Theme, r: Rect, label: &str, on: bool, st: State, size: f32, s: f32) {
+    if on {
+        g.fill_rrect(r, 3.0 * s, t.accent);
+    } else if st.pressed {
+        g.fill_rrect(r, 3.0 * s, t.subtle_pressed);
+    } else if st.hover {
+        g.fill_rrect(r, 3.0 * s, t.subtle_hover);
+    }
+    let (fg, weight) = if on { (t.on_accent, W_SEMIBOLD) } else { (t.text, W_REGULAR) };
+    g.text(label, r, size, weight, fg, Align::Center);
+}
+
+/// Mirror pill label: which side is copied onto which (the axis follows from it).
+fn mirror_side_label(axis: MirrorAxis, dir: MirrorDir) -> &'static str {
+    match (axis, dir) {
+        (MirrorAxis::Vertical, MirrorDir::Forward) => "L → R",
+        (MirrorAxis::Vertical, MirrorDir::Reverse) => "R → L",
+        (MirrorAxis::Horizontal, MirrorDir::Forward) => "T → B",
+        (MirrorAxis::Horizontal, MirrorDir::Reverse) => "B → T",
+    }
+}
+
 fn accent_button(g: &Gfx, t: &Theme, r: Rect, label: &str, st: State, s: f32) {
     let fill = if st.pressed {
         t.accent_pressed
@@ -1305,7 +1368,8 @@ fn accent_button(g: &Gfx, t: &Theme, r: Rect, label: &str, st: State, s: f32) {
         t.accent
     };
     g.fill_rrect(r, fluent::RADIUS * s, fill);
-    g.text(label, r, 14.0 * s, W_SEMIBOLD, t.on_accent, Align::Center);
+    let size = if r.h() < 31.0 * s { 12.5 } else { 14.0 };
+    g.text(label, r, size * s, W_SEMIBOLD, t.on_accent, Align::Center);
 }
 
 /// Fluent theme-aware floating surface (exact match to recording editor menus).
@@ -1357,14 +1421,23 @@ fn tooltip_for(b: Btn) -> (&'static str, &'static str) {
         },
         Btn::Eyedropper => ("Eyedropper (Shift: copy hex)", "I"),
         Btn::Style => ("Color & size", "1–8  [ ]"),
-        Btn::Crop => ("Crop / Straighten / Expand", "C"),
-        Btn::Mirror => ("Split-axis mirror", "M"),
-        Btn::Region => ("Region select / paste", "G"),
-        Btn::RotCcw => ("Rotate 90° left", "Alt+Left"),
-        Btn::RotCw => ("Rotate 90° right", "Alt+Right"),
-        Btn::FlipH => ("Flip horizontal", "Alt+H"),
-        Btn::FlipV => ("Flip vertical", "Alt+V"),
-        Btn::Resize => ("Resize image", ""),
+        Btn::Crop => ("Crop, straighten, expand", "C"),
+        Btn::Mirror => ("Mirror one side onto the other", "M"),
+        Btn::Region => ("Select region", "G"),
+        Btn::RotCcw => ("Rotate image left", "Alt+Left"),
+        Btn::RotCw => ("Rotate image right", "Alt+Right"),
+        Btn::FlipH => ("Flip image left to right", "Alt+H"),
+        Btn::FlipV => ("Flip image top to bottom", "Alt+V"),
+        Btn::Patch(PatchOp::RotateCcw) => ("Rotate selection left", "Alt+Left"),
+        Btn::Patch(PatchOp::RotateCw) => ("Rotate selection right", "Alt+Right"),
+        Btn::Patch(PatchOp::FlipH) => ("Flip selection left to right", "Alt+H"),
+        Btn::Patch(PatchOp::FlipV) => ("Flip selection top to bottom", "Alt+V"),
+        Btn::MirrorSide(MirrorAxis::Vertical, MirrorDir::Forward) => ("Left side onto the right", ""),
+        Btn::MirrorSide(MirrorAxis::Vertical, MirrorDir::Reverse) => ("Right side onto the left", ""),
+        Btn::MirrorSide(MirrorAxis::Horizontal, MirrorDir::Forward) => ("Top onto the bottom", ""),
+        Btn::MirrorSide(MirrorAxis::Horizontal, MirrorDir::Reverse) => ("Bottom onto the top", ""),
+        Btn::MirrorMode(MirrorMode::Replace) => ("Keep the size", ""),
+        Btn::MirrorMode(MirrorMode::Extend) => ("Keep one side and add its mirror", ""),
         Btn::DimPill => ("Click to resize image", ""),
         Btn::ZoomOut => ("Zoom out", "Ctrl+-"),
         Btn::ZoomReset => ("Reset to 100%", "Ctrl+1"),

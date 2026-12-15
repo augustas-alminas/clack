@@ -12,7 +12,6 @@ mod render;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Result, PCWSTR};
@@ -63,9 +62,12 @@ pub(super) enum Btn {
     RotCw,
     FlipH,
     FlipV,
+    /// Opens the resize popover (from the dimension pill).
     Resize,
-    MirrorAxis(MirrorAxis),
-    MirrorDir(MirrorDir),
+    /// Rotate / flip the Region selection (pill buttons); the rail ones always act on the image.
+    Patch(PatchOp),
+    /// Which side is mirrored onto which: the axis and the direction in one choice.
+    MirrorSide(MirrorAxis, MirrorDir),
     MirrorMode(MirrorMode),
     CropAspect(AspectPreset),
     CropFill(BgFill),
@@ -316,11 +318,6 @@ impl ImageEditor {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             crate::overlay::force_foreground(self.hwnd);
         }
-    }
-
-    pub fn mark_exported(&mut self) {
-        self.model.dirty = false;
-        self.model.exported = true;
     }
 
     pub fn reset_device(&mut self, g: &Gfx) {
@@ -800,9 +797,14 @@ impl ImageEditor {
                 self.on_wheel(g, delta, Pt::new(pt.x as f32, pt.y as f32));
                 Some(LRESULT(0))
             }
+            // Alt keys the editor owns (rotate / flip); every other one goes to DefWindowProc so
+            // Alt+F4 closes and Alt+Space opens the window menu.
+            WM_SYSKEYDOWN if !matches!(VIRTUAL_KEY(wp.0 as u16), VK_LEFT | VK_RIGHT | VK_H | VK_V) => None,
+            // Alt+H / Alt+V have no menu mnemonic to match: without this DefWindowProc beeps.
+            WM_SYSCHAR if matches!(char::from_u32(wp.0 as u32), Some('h' | 'H' | 'v' | 'V')) => Some(LRESULT(0)),
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = VIRTUAL_KEY(wp.0 as u16);
-                if vk == VK_SPACE && self.text.is_none() && self.popover != Popover::Resize {
+                if msg == WM_KEYDOWN && vk == VK_SPACE && self.text.is_none() && self.popover != Popover::Resize {
                     self.space_down = true;
                     self.set_cursor(g);
                     return (Some(LRESULT(0)), ImgEditorAction::None);
@@ -1137,16 +1139,15 @@ impl ImageEditor {
                     *moved = true;
                 }
                 if *moved {
-                    if let Some(m) = &mut self.model.mirror {
+                    if let Some(m) = &self.model.mirror {
+                        // The kept side stays put on screen (see `set_mirror_pos`), so in every
+                        // mode the axis moves with the pointer.
                         let delta = match m.axis {
                             MirrorAxis::Vertical => (p.x - start.x) / zoom,
                             MirrorAxis::Horizontal => (p.y - start.y) / zoom,
                         };
-                        let raw = match (m.mode, m.dir) {
-                            (MirrorMode::Extend, MirrorDir::Reverse) => *orig_pos as f32 - delta,
-                            _ => *orig_pos as f32 + delta,
-                        };
-                        m.set_pos(raw, iw, ih, 6.0 * s / zoom, !alt);
+                        let raw = *orig_pos as f32 + delta;
+                        self.set_mirror_pos(raw, 6.0 * s / zoom, !alt);
                     }
                 }
             }
@@ -1367,18 +1368,13 @@ impl ImageEditor {
                 self.sync_gpu(g);
             } else if let Some(sel_r) = self.model.region.rect {
                 let rs = self.rect_to_screen(l.well, sel_r);
-                if rs.contains(p) {
-                    let dup = key_down(VK_MENU);
-                    if let Ok(baked) = self.bake_composite(g) {
-                        if self.model.lift_region(Arc::new(baked), dup) {
-                            self.sync_gpu(g);
-                            if let Some(patch) = &self.model.region.patch {
-                                self.drag = Drag::PatchMove { start: p, orig: patch.rect };
-                                self.capture_mouse();
-                                self.invalidate();
-                                return ImgEditorAction::None;
-                            }
-                        }
+                if rs.contains(p) && self.model.lift_region(key_down(VK_MENU)) {
+                    self.sync_gpu(g);
+                    if let Some(patch) = &self.model.region.patch {
+                        self.drag = Drag::PatchMove { start: p, orig: patch.rect };
+                        self.capture_mouse();
+                        self.invalidate();
+                        return ImgEditorAction::None;
                     }
                 }
             }
@@ -1609,7 +1605,7 @@ impl ImageEditor {
     fn activate(&mut self, g: &Gfx, b: Btn) -> ImgEditorAction {
         match b {
             Btn::AnnotTool(t) => {
-                self.leave_image_modes(g, true);
+                self.leave_image_modes(g);
                 self.commit_text();
                 self.model.tool = ModeTool::Annot(t);
                 self.model.prev_tool = ModeTool::Annot(t);
@@ -1618,7 +1614,7 @@ impl ImageEditor {
                 self.model.resize = None;
             }
             Btn::Eyedropper => {
-                self.leave_image_modes(g, true);
+                self.leave_image_modes(g);
                 self.commit_text();
                 if self.model.tool == ModeTool::Eyedropper {
                     self.model.tool = self.model.prev_tool;
@@ -1650,7 +1646,7 @@ impl ImageEditor {
                 if self.model.crop.is_some() {
                     self.cancel_active_mode();
                 } else {
-                    self.leave_image_modes(g, true);
+                    self.leave_image_modes(g);
                     self.commit_text();
                     self.prepare_mode_preview(g);
                     self.model.crop = Some(CropState::new(self.model.w(), self.model.h()));
@@ -1667,7 +1663,7 @@ impl ImageEditor {
                 if self.model.mirror.is_some() {
                     self.cancel_active_mode();
                 } else {
-                    self.leave_image_modes(g, true);
+                    self.leave_image_modes(g);
                     self.commit_text();
                     self.prepare_mode_preview(g);
                     self.model.mirror = Some(MirrorState::new(self.model.w(), self.model.h()));
@@ -1681,27 +1677,29 @@ impl ImageEditor {
                 }
             }
             Btn::Region => {
+                // Like Crop and Mirror: the mode's own button turns it off without applying.
                 if self.model.tool == ModeTool::Region {
-                    self.leave_image_modes(g, true);
+                    self.cancel_active_mode();
                     self.model.tool = ModeTool::Annot(Tool::Select);
                 } else {
-                    self.leave_image_modes(g, false);
+                    self.leave_image_modes(g);
                     self.commit_text();
                     self.model.tool = ModeTool::Region;
                     self.model.selected = None;
                     self.popover = Popover::None;
                 }
             }
-            Btn::RotCcw => self.apply_transform_op(g, PatchOp::RotateCcw),
-            Btn::RotCw => self.apply_transform_op(g, PatchOp::RotateCw),
-            Btn::FlipH => self.apply_transform_op(g, PatchOp::FlipH),
-            Btn::FlipV => self.apply_transform_op(g, PatchOp::FlipV),
+            Btn::RotCcw => self.transform_image(g, PatchOp::RotateCcw),
+            Btn::RotCw => self.transform_image(g, PatchOp::RotateCw),
+            Btn::FlipH => self.transform_image(g, PatchOp::FlipH),
+            Btn::FlipV => self.transform_image(g, PatchOp::FlipV),
+            Btn::Patch(op) => self.transform_selection(g, op),
             Btn::Resize => {
                 if self.popover == Popover::Resize {
                     self.popover = Popover::None;
                     self.model.resize = None;
                 } else {
-                    self.leave_image_modes(g, true);
+                    self.leave_image_modes(g);
                     self.commit_text();
                     self.model.resize = Some(ResizePopover::open(self.model.w(), self.model.h()));
                     self.popover = Popover::Resize;
@@ -1709,14 +1707,10 @@ impl ImageEditor {
                 }
             }
             Btn::DimPill => return self.activate(g, Btn::Resize),
-            Btn::MirrorAxis(axis) => {
+            Btn::MirrorSide(axis, dir) => {
                 let (w, h) = (self.model.w(), self.model.h());
                 if let Some(m) = &mut self.model.mirror {
                     m.set_axis(axis, w, h);
-                }
-            }
-            Btn::MirrorDir(dir) => {
-                if let Some(m) = &mut self.model.mirror {
                     m.dir = dir;
                 }
             }
@@ -1831,22 +1825,56 @@ impl ImageEditor {
         ImgEditorAction::None
     }
 
-    fn apply_transform_op(&mut self, g: &Gfx, op: PatchOp) {
-        self.commit_text();
-        // If Region mode has a patch or selection, transform ONLY that patch!
-        if self.model.tool == ModeTool::Region {
-            if self.model.region.patch.is_none() && self.model.region.rect.is_some() {
-                if let Ok(baked) = self.bake_composite(g) {
-                    self.model.lift_region(Arc::new(baked), false);
-                }
-            }
-            if self.model.transform_patch(op) {
-                self.sync_gpu(g);
-                return;
-            }
+    fn has_selection(&self) -> bool {
+        self.model.tool == ModeTool::Region && (self.model.region.patch.is_some() || self.model.region.rect.is_some())
+    }
+
+    /// Keyboard rotate / flip: the Region selection if there is one, else the whole image.
+    fn transform_target(&mut self, g: &Gfx, op: PatchOp) {
+        if self.has_selection() {
+            self.transform_selection(g, op);
+        } else {
+            self.transform_image(g, op);
         }
-        // Otherwise apply lossless transform to the whole image (and live annotations).
-        self.leave_image_modes(g, true);
+    }
+
+    /// Moves the mirror split. In Extend mode the output grows or shrinks with the split; the
+    /// camera keeps the kept side (left / top for Forward, right / bottom for Reverse) where it
+    /// is on screen, so the axis follows the pointer instead of the edges moving under it.
+    fn set_mirror_pos(&mut self, raw: f32, snap_tol: f32, allow_snap: bool) {
+        let (iw, ih) = (self.model.w(), self.model.h());
+        let Some(m) = &mut self.model.mirror else { return };
+        let before = m.out_size(iw, ih);
+        m.set_pos(raw, iw, ih, snap_tol, allow_snap);
+        if m.mode != MirrorMode::Extend {
+            return;
+        }
+        let after = m.out_size(iw, ih);
+        let sign = if m.dir == MirrorDir::Forward { 0.5 } else { -0.5 };
+        let z = self.model.camera.zoom;
+        let d = Pt::new((after.0 as f32 - before.0 as f32) * z * sign, (after.1 as f32 - before.1 as f32) * z * sign);
+        if d.x != 0.0 || d.y != 0.0 {
+            self.model.camera.pan = self.model.camera.pan.add(d);
+            self.model.camera.fit_mode = false;
+        }
+    }
+
+    /// Rotates / flips the Region selection, lifting it into a floating patch first.
+    fn transform_selection(&mut self, g: &Gfx, op: PatchOp) {
+        self.commit_text();
+        if self.model.region.patch.is_none() && self.model.region.rect.is_some() {
+            self.model.lift_region(false);
+        }
+        if self.model.transform_patch(op) {
+            self.sync_gpu(g);
+        }
+    }
+
+    /// Lossless rotate / flip of the whole image and its live annotations. An open mode is
+    /// applied first, like any other way of leaving it.
+    fn transform_image(&mut self, g: &Gfx, op: PatchOp) {
+        self.commit_text();
+        self.leave_image_modes(g);
         match op {
             PatchOp::FlipH => self.model.flip_h(Some(g)),
             PatchOp::FlipV => self.model.flip_v(Some(g)),
@@ -1910,15 +1938,11 @@ impl ImageEditor {
         self.model.region.rect = None;
     }
 
-    fn leave_image_modes(&mut self, g: &Gfx, stamp_patch: bool) {
-        if self.model.mirror.take().is_some() || self.model.crop.take().is_some() {
-            self.preview_bmp = None;
-        }
-        if stamp_patch && self.model.region.patch.is_some() {
-            self.model.stamp_patch();
-            self.sync_gpu(g);
-        } else if !stamp_patch {
-            self.model.cancel_patch();
+    /// Leaving Crop, Mirror or a floating Region patch by any route other than Cancel / Esc
+    /// (another tool, a rail action, paste, export) applies it; undo reverts it in one step.
+    fn leave_image_modes(&mut self, g: &Gfx) {
+        if self.model.mirror.is_some() || self.model.crop.is_some() || self.model.region.patch.is_some() {
+            self.apply_active_mode(g);
         }
         self.model.region.rect = None;
     }
@@ -1930,24 +1954,19 @@ impl ImageEditor {
             self.model.stamp_patch();
             self.sync_gpu(g);
             if let Some((px, r)) = prev {
-                let base = self.model.image.clone();
-                self.model.paste_patch((*px).clone(), base);
+                self.model.paste_patch((*px).clone());
                 if let Some(p) = &mut self.model.region.patch {
                     p.rect = r.offset(14.0, 14.0);
                     self.model.region.rect = Some(p.rect);
                 }
                 self.sync_gpu(g);
             }
-        } else if self.model.region.rect.is_some() {
-            if let Ok(baked) = self.bake_composite(g) {
-                if self.model.lift_region(Arc::new(baked), true) {
-                    if let Some(p) = &mut self.model.region.patch {
-                        p.rect = p.rect.offset(14.0, 14.0);
-                        self.model.region.rect = Some(p.rect);
-                    }
-                    self.sync_gpu(g);
-                }
+        } else if self.model.region.rect.is_some() && self.model.lift_region(true) {
+            if let Some(p) = &mut self.model.region.patch {
+                p.rect = p.rect.offset(14.0, 14.0);
+                self.model.region.rect = Some(p.rect);
             }
+            self.sync_gpu(g);
         }
     }
 
@@ -1965,14 +1984,8 @@ impl ImageEditor {
             }
             self.model.region.rect = None;
             self.sync_gpu(g);
-        } else if let Some(r) = self.model.region.rect.take() {
-            let before = Snapshot { image: self.model.image.clone(), annots: self.model.annots.clone() };
-            if let Ok(baked) = self.bake_composite(g) {
-                let r = r.round();
-                let cleared = baked.clear_region(r.x0 as i32, r.y0 as i32, r.w() as u32, r.h() as u32, self.model.region.fill.color());
-                self.model.commit_baked(cleared, before);
-                self.sync_gpu(g);
-            }
+        } else if self.model.clear_selection() {
+            self.sync_gpu(g);
         }
     }
 
@@ -2002,24 +2015,20 @@ impl ImageEditor {
     }
 
     fn paste_from_clipboard(&mut self, g: &Gfx) {
-        self.commit_text();
-        if self.model.mirror.is_some() || self.model.crop.is_some() {
-            self.leave_image_modes(g, true);
-        } else if self.model.region.patch.is_some() {
-            self.model.stamp_patch();
-            self.sync_gpu(g);
-        }
         match clipboard::get_image(self.hwnd) {
-            Ok(Some(img)) => {
-                if let Ok(baked) = self.bake_composite(g) {
-                    self.model.paste_patch(img, Arc::new(baked));
-                    self.sync_gpu(g);
-                    self.invalidate();
-                }
-            }
+            Ok(Some(img)) => self.paste_image(g, img),
             Ok(None) => {}
             Err(e) => crate::app::report_error(&format!("Couldn't paste image: {e}")),
         }
+    }
+
+    /// Floats `img` as a new patch over the image (under the live annotations).
+    fn paste_image(&mut self, g: &Gfx, img: ImageBuf) {
+        self.commit_text();
+        self.leave_image_modes(g);
+        self.model.paste_patch(img);
+        self.sync_gpu(g);
+        self.invalidate();
     }
 
     fn export_action(&mut self, g: &Gfx, copy: bool) -> ImgEditorAction {
@@ -2061,13 +2070,7 @@ impl ImageEditor {
         // Shift+Drop pastes the dropped image as a floating patch; plain drop opens it!
         if key_down(VK_SHIFT) {
             match crate::imageio::decode_file(&path) {
-                Ok(img) => {
-                    if let Ok(baked) = self.bake_composite(g) {
-                        self.model.paste_patch(img, Arc::new(baked));
-                        self.sync_gpu(g);
-                        self.invalidate();
-                    }
-                }
+                Ok(img) => self.paste_image(g, img),
                 Err(e) => crate::app::report_error(&e),
             }
             return ImgEditorAction::None;
@@ -2122,26 +2125,26 @@ impl ImageEditor {
             return ImgEditorAction::None;
         }
 
-        // Alt + arrows / H / V: rotate & flip (floating patch if active, else whole image)
+        // Alt + arrows / H / V: rotate & flip (the Region selection if there is one, else the image)
         if alt && !ctrl {
             match vk {
                 VK_LEFT => {
-                    self.apply_transform_op(g, PatchOp::RotateCcw);
+                    self.transform_target(g, PatchOp::RotateCcw);
                     self.invalidate();
                     return ImgEditorAction::None;
                 }
                 VK_RIGHT => {
-                    self.apply_transform_op(g, PatchOp::RotateCw);
+                    self.transform_target(g, PatchOp::RotateCw);
                     self.invalidate();
                     return ImgEditorAction::None;
                 }
                 VK_H => {
-                    self.apply_transform_op(g, PatchOp::FlipH);
+                    self.transform_target(g, PatchOp::FlipH);
                     self.invalidate();
                     return ImgEditorAction::None;
                 }
                 VK_V => {
-                    self.apply_transform_op(g, PatchOp::FlipV);
+                    self.transform_target(g, PatchOp::FlipV);
                     self.invalidate();
                     return ImgEditorAction::None;
                 }
@@ -2152,8 +2155,7 @@ impl ImageEditor {
         // Arrow nudging in Mirror mode (1 px, Shift = 10 px) or Floating Patch
         if !alt && !ctrl && matches!(vk, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN) {
             let step = if shift { 10 } else { 1 };
-            let (w, h) = (self.model.w(), self.model.h());
-            if let Some(m) = &mut self.model.mirror {
+            if let Some(m) = &self.model.mirror {
                 let d = match (m.axis, vk) {
                     (MirrorAxis::Vertical, VK_LEFT) => -step,
                     (MirrorAxis::Vertical, VK_RIGHT) => step,
@@ -2162,7 +2164,8 @@ impl ImageEditor {
                     _ => 0,
                 };
                 if d != 0 {
-                    m.set_pos((m.pos + d) as f32, w, h, 0.0, false);
+                    let raw = (m.pos + d) as f32;
+                    self.set_mirror_pos(raw, 0.0, false);
                     self.invalidate();
                     return ImgEditorAction::None;
                 }
@@ -2193,6 +2196,11 @@ impl ImageEditor {
                     self.cancel_active_mode();
                 } else if self.model.selected.is_some() {
                     self.model.selected = None;
+                } else if self.model.tool == ModeTool::Eyedropper {
+                    self.model.tool = self.model.prev_tool;
+                } else {
+                    // Nothing left to back out of: close, as the recording editor does.
+                    return self.request_close();
                 }
             }
             VK_RETURN => {
@@ -2231,7 +2239,7 @@ impl ImageEditor {
                 self.duplicate_region(g);
             }
             _ if ctrl && vk == VK_A => {
-                self.leave_image_modes(g, true);
+                self.leave_image_modes(g);
                 self.model.tool = ModeTool::Region;
                 self.model.region.rect = Some(Rect::xywh(0.0, 0.0, self.model.w() as f32, self.model.h() as f32));
             }
@@ -2596,14 +2604,14 @@ impl ImageEditor {
     }
 
     pub fn dev_enter_mirror(&mut self, g: &Gfx, axis: MirrorAxis, pos: i32, dir: MirrorDir, mode: MirrorMode) {
-        self.leave_image_modes(g, true);
+        self.cancel_active_mode();
         self.prepare_mode_preview(g);
         self.model.mirror = Some(MirrorState { axis, pos, dir, mode, snapped: false });
         self.model.tool = ModeTool::Mirror;
     }
 
     pub fn dev_enter_crop(&mut self, g: &Gfx, rect: Rect, angle_deg: f32, fill: BgFill) {
-        self.leave_image_modes(g, true);
+        self.cancel_active_mode();
         self.prepare_mode_preview(g);
         self.model.crop = Some(CropState { rect, angle_deg, aspect: AspectPreset::Free, fill, custom_rect: true });
         self.model.tool = ModeTool::Crop;
@@ -2621,11 +2629,37 @@ impl ImageEditor {
     }
 
     pub fn dev_rotate_cw(&mut self, g: &Gfx) {
-        self.apply_transform_op(g, PatchOp::RotateCw);
+        self.transform_image(g, PatchOp::RotateCw);
     }
 
     pub fn dev_flip_h(&mut self, g: &Gfx) {
-        self.apply_transform_op(g, PatchOp::FlipH);
+        self.transform_image(g, PatchOp::FlipH);
+    }
+
+    /// Picks the Select tool the way a click on its button does (applies any open mode).
+    pub fn dev_pick_select(&mut self, g: &Gfx) {
+        self.activate(g, Btn::AnnotTool(Tool::Select));
+    }
+
+    /// Moves the mirror split as a drag or arrow key would.
+    pub fn dev_drag_mirror_to(&mut self, pos: i32) {
+        self.set_mirror_pos(pos as f32, 0.0, false);
+    }
+
+    /// Screen x of the mirror axis (vertical axis) as drawn.
+    pub fn dev_mirror_axis_x(&self, g: &Gfx) -> Option<f32> {
+        let m = self.model.mirror.as_ref()?;
+        let l = self.layout(g);
+        let (ow, oh) = m.out_size(self.model.w(), self.model.h());
+        let out_r = self.model.camera.image_rect(l.well, ow, oh);
+        Some(match m.mode {
+            MirrorMode::Replace => out_r.x0 + m.pos as f32 * self.model.camera.zoom,
+            MirrorMode::Extend => out_r.cx(),
+        })
+    }
+
+    pub fn dev_undo(&mut self, g: &Gfx) {
+        self.activate(g, Btn::Undo);
     }
 
     pub fn dev_resize(&mut self, g: &Gfx, nw: u32, nh: u32) -> Result<()> {
@@ -2648,18 +2682,16 @@ impl ImageEditor {
     }
 
     pub fn dev_enter_region_patch(&mut self, g: &Gfx, rect: Rect) {
-        self.leave_image_modes(g, true);
+        self.cancel_active_mode();
         self.model.tool = ModeTool::Region;
         self.model.region.rect = Some(rect);
-        if let Ok(baked) = self.bake_composite(g) {
-            if self.model.lift_region(Arc::new(baked), true) {
-                self.model.transform_patch(PatchOp::FlipH);
-                if let Some(p) = &mut self.model.region.patch {
-                    p.rect = p.rect.offset(rect.w(), 0.0);
-                    self.model.region.rect = Some(p.rect);
-                }
-                self.sync_gpu(g);
+        if self.model.lift_region(true) {
+            self.model.transform_patch(PatchOp::FlipH);
+            if let Some(p) = &mut self.model.region.patch {
+                p.rect = p.rect.offset(rect.w(), 0.0);
+                self.model.region.rect = Some(p.rect);
             }
+            self.sync_gpu(g);
         }
     }
 }

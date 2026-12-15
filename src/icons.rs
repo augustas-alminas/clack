@@ -234,8 +234,12 @@ fn def(icon: Icon) -> &'static [(&'static str, bool)] {
             ("M11 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-6", false),
             ("M18.5 2.5a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4z", false),
         ],
+        // Dashed axis like the draggable one on the canvas, so it reads apart from Flip H.
         Icon::Mirror => &[
-            ("M12 2.5v19", false),
+            ("M12 2.5v2", false),
+            ("M12 7.5v3", false),
+            ("M12 13.5v3", false),
+            ("M12 19.5v2", false),
             ("M3.5 6.5h5.5v11H3.5z", true),
             ("M15 6.5h5.5v11H15z", false),
         ],

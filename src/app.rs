@@ -168,8 +168,8 @@ pub struct App {
     rec_exports: Vec<(u64, HWND)>,
     /// Open image editors (each snip / opened image gets its own window).
     img_editors: Vec<ImageEditor>,
-    /// Export jobs writing an edited image: `(job_id, hwnd, close_on_ok)`.
-    img_exports: Vec<(u64, HWND, bool)>,
+    /// Export jobs writing an edited image, and the editor each came from.
+    img_exports: Vec<(u64, HWND)>,
     updater: updater::Channel,
     update_state: UpdateState,
     available_update: Option<Available>,
@@ -951,13 +951,13 @@ impl App {
             ImgEditorAction::Export { pbgra, w, h, format, copy, anchor, scale } => {
                 self.job_seq += 1;
                 let id = self.job_seq;
+                // Save and Copy both work like a snip (and like the recording editor): the editor
+                // hides at once, closes once the file is written, and comes back if that fails.
                 if let Some(e) = self.img_editors.iter().find(|e| e.hwnd() == hwnd) {
                     UiState::update(|s| e.store_prefs(s));
-                    if copy {
-                        e.hide();
-                    }
+                    e.hide();
                 }
-                self.img_exports.push((id, hwnd, copy));
+                self.img_exports.push((id, hwnd));
                 let detail = match format {
                     ImgFormat::Png => "Encoding PNG…",
                     ImgFormat::Jpg => "Encoding JPG…",
@@ -1170,18 +1170,12 @@ impl App {
                 e.show_again(); // nothing lost: try again or pick another folder
             }
         }
-        let img_ed = self.img_exports.iter().position(|(id, _, _)| *id == out.id).map(|i| self.img_exports.remove(i));
-        if let Some((_, hwnd, close_on_ok)) = img_ed {
+        let img_ed = self.img_exports.iter().position(|(id, _)| *id == out.id).map(|i| self.img_exports.remove(i));
+        if let Some((_, hwnd)) = img_ed {
             if out.result.is_ok() {
-                if close_on_ok {
-                    self.close_img_editor(hwnd);
-                } else if let Some(e) = self.img_editors.iter_mut().find(|e| e.hwnd() == hwnd) {
-                    e.mark_exported();
-                }
-            } else if close_on_ok {
-                if let Some(e) = self.img_editors.iter_mut().find(|e| e.hwnd() == hwnd) {
-                    e.show_again();
-                }
+                self.close_img_editor(hwnd);
+            } else if let Some(e) = self.img_editors.iter().find(|e| e.hwnd() == hwnd) {
+                e.show_again(); // nothing lost: try again or pick another folder
             }
         }
         match out.result {
