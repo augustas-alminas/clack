@@ -421,12 +421,12 @@ fn parse_dib(bytes: &[u8], is_v5: bool) -> Result<crate::imageio::ImageBuf, Stri
     // Legacy GDI / apps often leave the 4th byte as 0 for opaque 32-bpp DIBs.
     let use_alpha = (has_v5_alpha_mask || any_alpha) && !all_alpha_zero;
     if !use_alpha {
-        for px in out.chunks_exact_mut(4) {
+        for px in out.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
     } else {
         // Premultiply straight BGRA -> PBGRA.
-        for px in out.chunks_exact_mut(4) {
+        for px in out.as_chunks_mut::<4>().0 {
             let a = px[3] as u16;
             if a == 0 {
                 px[0] = 0;

@@ -62,8 +62,8 @@ impl ImageBuf {
         let p = color_to_pbgra(c);
         let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
         if p != [0, 0, 0, 0] {
-            for dst in pixels.chunks_exact_mut(4) {
-                dst.copy_from_slice(&p);
+            for dst in pixels.as_chunks_mut::<4>().0 {
+                *dst = p;
             }
         }
         Self { w, h, pixels }
@@ -567,7 +567,7 @@ pub fn encode_jpg(pbgra: &[u8], w: u32, h: u32, bg: [u8; 3]) -> Result<Vec<u8>, 
     for y in 0..h as usize {
         let srow = &pbgra[y * w as usize * 4..(y + 1) * w as usize * 4];
         let drow = &mut bgr[y * stride..y * stride + w as usize * 3];
-        for (s, d) in srow.chunks_exact(4).zip(drow.chunks_exact_mut(3)) {
+        for (s, d) in srow.as_chunks::<4>().0.iter().zip(drow.as_chunks_mut::<3>().0) {
             let a = s[3];
             if a == 255 {
                 d[0] = s[0];
