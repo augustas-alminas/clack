@@ -438,7 +438,9 @@ impl App {
     /// the mode key goes back through the modes, so that counts as taken too.
     fn hotkey_conflict(&self, slot: Slot, h: Hotkey) -> Option<String> {
         let back = |k: Hotkey| (!k.has(MOD_SHIFT)).then(|| k.with_shift_toggled());
-        for other in ALL_SLOTS.into_iter().filter(|o| *o != slot) {
+        // The editor's key is hidden and inactive while the editor is off, so it blocks nothing.
+        let active = |o: &Slot| *o != Slot::Edit || self.cfg.image_editor;
+        for other in ALL_SLOTS.into_iter().filter(|o| *o != slot && active(o)) {
             let Some(o) = self.hotkeys[slot_index(other)] else { continue };
             if o == h {
                 return Some(format!("{} is already the {} shortcut.", h.text(), other.label()));
@@ -522,7 +524,7 @@ impl App {
         overlay::Keys {
             mode_next: self.hotkeys[slot_index(Slot::ModeNext)],
             snip_record: self.hotkeys[slot_index(Slot::SnipRecord)],
-            edit: self.hotkeys[slot_index(Slot::Edit)],
+            edit: self.hotkeys[slot_index(Slot::Edit)].filter(|_| self.cfg.image_editor),
             tools: TOOLS.map(|t| self.hotkeys[slot_index(Slot::Tool(t))]),
         }
     }
@@ -1309,6 +1311,19 @@ impl App {
                         self.cfg.magnifier = v;
                         save_value("magnifier", b);
                     }
+                    Field::ImageEditor => {
+                        self.cfg.image_editor = v;
+                        save_value("image_editor", b);
+                        // While the editor was off, its key may have gone to another overlay
+                        // key; turning it on never takes it back (as with keys added later).
+                        if let Some(h) = self.hotkeys[slot_index(Slot::Edit)].filter(|_| v) {
+                            if self.hotkey_conflict(Slot::Edit, h).is_some() {
+                                let _ = self.set_hotkey(Slot::Edit, None);
+                                self.sync_settings();
+                            }
+                        }
+                        self.sync_overlay_keys();
+                    }
 
                     Field::Autostart => {
                         if !tray::set_autostart(v) {
@@ -1585,6 +1600,7 @@ fn tray_menu(hwnd: HWND, wp: WPARAM) {
         record_hotkey: app.cfg.record_hotkey.clone(),
         record_start_hotkey: app.cfg.record_start_hotkey.clone(),
         recording: app.recording.is_some(),
+        image_editor: app.cfg.image_editor,
         update_version: app.available_update.as_ref().map(|a| a.version.clone()),
     });
     let Some(info) = info else { return };

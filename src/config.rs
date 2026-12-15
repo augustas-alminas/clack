@@ -51,6 +51,9 @@ pub struct Config {
     pub copy_image_data: bool,
     /// Show the pixel magnifier while selecting.
     pub magnifier: bool,
+    /// Offer the image editor: the Edit button and key in the snip overlay, and "Edit clipboard
+    /// image" / "Open image…" in the tray. Off by default; configs from before it stay off.
+    pub image_editor: bool,
     /// Darkness of the area outside the selection (0..1).
     pub dim: f32,
     /// How long the "Copied" toast stays up, in seconds.
@@ -85,6 +88,7 @@ impl Default for Config {
             file_name: "Snip {date} {time}".into(),
             copy_image_data: true,
             magnifier: true,
+            image_editor: false,
             dim: 0.5,
             toast_seconds: 1.0,
             check_updates: true,
@@ -146,6 +150,10 @@ copy_image_data = true
 
 # Show the pixel magnifier next to the cursor while selecting.
 magnifier = true
+
+# Offer the image editor: an Edit button (and edit_key) in the snip toolbar, and
+# "Edit clipboard image" / "Open image..." in the tray menu.
+image_editor = false
 
 # Darkness of the screen outside the selection (0.0 - 1.0).
 dim = 0.5
@@ -430,5 +438,13 @@ mod tests {
         assert_eq!(Config::parse(r#"pen_key = "Q""#).unwrap().edit_key, "Ctrl+E");
         let both = ["snip_record_key = \"Ctrl+E\"", "edit_key = \"Ctrl+E\""].join("\n");
         assert_eq!(Config::parse(&both).unwrap().edit_key, "Ctrl+E");
+    }
+
+    #[test]
+    fn image_editor_is_off_unless_turned_on() {
+        assert!(!Config::default().image_editor);
+        // A config from before the setting existed stays off.
+        assert!(!Config::parse(r#"magnifier = true"#).unwrap().image_editor);
+        assert!(Config::parse("image_editor = true").unwrap().image_editor);
     }
 }

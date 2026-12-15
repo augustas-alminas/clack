@@ -183,6 +183,7 @@ pub enum Folder {
 pub enum Field {
     CopyImage,
     Magnifier,
+    ImageEditor,
     Autostart,
     CheckUpdates,
 }
@@ -219,6 +220,7 @@ pub struct Model {
     pub file_name: String,
     pub copy_image: bool,
     pub magnifier: bool,
+    pub image_editor: bool,
     pub autostart: bool,
     /// Whether Windows starts Clack for Win+Shift+S; `None` when this Windows has no default
     /// app for the shortcut.
@@ -241,6 +243,7 @@ impl Model {
             file_name: cfg.file_name.clone(),
             copy_image: cfg.copy_image_data,
             magnifier: cfg.magnifier,
+            image_editor: cfg.image_editor,
             autostart,
             screenclip,
             check_updates: cfg.check_updates,
@@ -268,6 +271,7 @@ impl Model {
         match f {
             Field::CopyImage => self.copy_image,
             Field::Magnifier => self.magnifier,
+            Field::ImageEditor => self.image_editor,
             Field::Autostart => self.autostart,
             Field::CheckUpdates => self.check_updates,
         }
@@ -277,6 +281,7 @@ impl Model {
         match f {
             Field::CopyImage => self.copy_image = v,
             Field::Magnifier => self.magnifier = v,
+            Field::ImageEditor => self.image_editor = v,
             Field::Autostart => self.autostart = v,
             Field::CheckUpdates => self.check_updates = v,
         }

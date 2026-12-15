@@ -155,6 +155,8 @@ pub struct MenuInfo {
     pub record_start_hotkey: String,
     /// A recording is running: the Record item stops it.
     pub recording: bool,
+    /// The image editor is turned on in settings: offer its entries.
+    pub image_editor: bool,
     /// Newer version available, if known.
     pub update_version: Option<String>,
 }
@@ -178,9 +180,11 @@ pub fn show_menu(hwnd: HWND, at: POINT, info: &MenuInfo) -> usize {
         } else {
             add(ID_RECORD, &with_key("Record", &info.record_hotkey));
         }
-        sep();
-        add(ID_EDIT_CLIPBOARD, "Edit clipboard image");
-        add(ID_OPEN_IMAGE, "Open image…");
+        if info.image_editor {
+            sep();
+            add(ID_EDIT_CLIPBOARD, "Edit clipboard image");
+            add(ID_OPEN_IMAGE, "Open image…");
+        }
         sep();
         add(ID_OPEN_FOLDER, "Open screenshots folder");
         add(ID_OPEN_RECORDINGS, "Open recordings folder");

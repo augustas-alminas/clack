@@ -368,6 +368,8 @@ pub struct Overlay {
     loupe_rgb: (u8, u8, u8),
     probe: Option<ColorProbe>,
     cfg_magnifier: bool,
+    /// The image editor is turned on in settings: show the Edit button and honour its key.
+    cfg_image_editor: bool,
     cfg_dim: f32,
     mode: Mode,
     /// Picking the area of a screen recording (see the module docs).
@@ -438,6 +440,7 @@ impl Overlay {
             loupe_rgb: (0, 0, 0),
             probe: None,
             cfg_magnifier: true,
+            cfg_image_editor: false,
             cfg_dim: 0.5,
             mode: Mode::from_id(&ui.mode),
             record: false,
@@ -649,6 +652,7 @@ impl Overlay {
 
     fn open(&mut self, g: &Gfx, cap: Capture, cfg: &Config) -> Result<()> {
         self.cfg_magnifier = cfg.magnifier;
+        self.cfg_image_editor = cfg.image_editor;
         self.cfg_dim = cfg.dim;
         self.crosshair.refresh();
         self.sel = None;
@@ -927,7 +931,9 @@ impl Overlay {
             seq.push(E::B(Btn::Undo, btn));
             seq.push(E::B(Btn::Redo, btn));
             seq.push(E::Sep);
-            seq.push(E::B(Btn::Edit, btn));
+            if self.cfg_image_editor {
+                seq.push(E::B(Btn::Edit, btn));
+            }
             seq.push(E::B(Btn::Save, btn));
             seq.push(E::B(Btn::Copy, copy_w));
             seq.push(E::B(Btn::Close, btn));
@@ -2304,7 +2310,7 @@ impl Overlay {
 
     /// Extracts the un-annotated selection pixels + translated live annotations for the image editor.
     fn edit_action(&mut self, g: &Gfx) -> Action {
-        if self.record {
+        if self.record || !self.cfg_image_editor {
             return Action::None;
         }
         self.commit_text();
