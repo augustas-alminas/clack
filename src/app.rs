@@ -942,6 +942,8 @@ impl App {
         if let Some(i) = self.img_editors.iter().position(|e| e.hwnd() == hwnd) {
             let mut e = self.img_editors.remove(i);
             e.destroy();
+            // A large image leaves hundreds of MB of driver upload memory behind otherwise.
+            self.gfx.trim_memory();
         }
     }
 

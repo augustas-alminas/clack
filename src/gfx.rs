@@ -129,6 +129,22 @@ impl Gfx {
         unsafe { self.d3d.GetDeviceRemovedReason().is_err() }
     }
 
+    /// Gives the driver's scratch memory back: the upload buffers behind large bitmaps stay
+    /// allocated after the bitmaps are released (about 450 MB after editing a 24 MP image)
+    /// until the device is trimmed. Live resources are kept; call between frames.
+    pub fn trim_memory(&self) {
+        unsafe {
+            let _ = self.ctx.Flush(None, None);
+            if let Ok(c) = self.d3d.GetImmediateContext() {
+                c.ClearState();
+                c.Flush();
+            }
+            if let Ok(d) = self.d3d.cast::<IDXGIDevice3>() {
+                d.Trim();
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- bitmaps
 
     /// Uploads BGRA pixels as an opaque bitmap (alpha ignored).
