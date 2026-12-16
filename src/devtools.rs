@@ -69,6 +69,7 @@ fn default_keys() -> crate::overlay::Keys {
         mode_next: Slot::ModeNext.default_hotkey(),
         snip_record: Slot::SnipRecord.default_hotkey(),
         edit: Slot::Edit.default_hotkey(),
+        copy_text: Slot::CopyText.default_hotkey(),
         tools: crate::annot::TOOLS.map(|t| Slot::Tool(t).default_hotkey()),
     }
 }
@@ -323,7 +324,13 @@ fn scenes(out: &Path, rep: &mut String) -> Result<(), String> {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
         // Default tool letters, except the pen moved to Q.
         let tools = crate::annot::TOOLS.map(|t| crate::hotkey::parse(&if t == Tool::Pen { 'Q' } else { t.key() }.to_string()).ok());
-        ov.set_keys(Keys { mode_next: crate::hotkey::parse("Tab").ok(), snip_record: crate::hotkey::parse("M").ok(), edit: None, tools });
+        ov.set_keys(Keys {
+            mode_next: crate::hotkey::parse("Tab").ok(),
+            snip_record: crate::hotkey::parse("M").ok(),
+            edit: None,
+            copy_text: crate::hotkey::parse("X").ok(),
+            tools,
+        });
         ov.dev_msg(&g, WM_KEYDOWN, VK_TAB.0 as usize, probe.x, probe.y);
         if ov.dev_current_mode() != Mode::Window {
             return Err(format!("Tab moved to {:?}, not Window", ov.dev_current_mode()));
@@ -333,14 +340,14 @@ fn scenes(out: &Path, rep: &mut String) -> Result<(), String> {
         if ov.dev_current_mode() != Mode::Area {
             return Err("three Tabs did not wrap back to Area".into());
         }
-        if !matches!(ov.dev_msg(&g, WM_KEYDOWN, b'M' as usize, probe.x, probe.y), Action::Switch { record: true }) {
+        if !matches!(ov.dev_msg(&g, WM_KEYDOWN, b'M' as usize, probe.x, probe.y), Action::Switch { record: true, .. }) {
             return Err("the snip / record key did not ask to switch to recording".into());
         }
         let (_, items) = ov.dev_mode_bar(&g).ok_or("no mode bar")?;
         let (_, rr) = items.iter().find(|(b, _)| *b == Btn::Record).copied().ok_or("no Record toggle")?;
         ov.dev_msg(&g, WM_MOUSEMOVE, 0, rr.cx(), rr.cy());
         ov.dev_msg(&g, WM_LBUTTONDOWN, 1, rr.cx(), rr.cy());
-        if !matches!(ov.dev_msg(&g, WM_LBUTTONUP, 0, rr.cx(), rr.cy()), Action::Switch { record: true }) {
+        if !matches!(ov.dev_msg(&g, WM_LBUTTONUP, 0, rr.cx(), rr.cy()), Action::Switch { record: true, .. }) {
             return Err("the Record toggle did not ask to switch to recording".into());
         }
         // The Snip toggle is already on: clicking it does nothing.
@@ -349,6 +356,22 @@ fn scenes(out: &Path, rep: &mut String) -> Result<(), String> {
         ov.dev_msg(&g, WM_LBUTTONDOWN, 1, sr.cx(), sr.cy());
         if !matches!(ov.dev_msg(&g, WM_LBUTTONUP, 0, sr.cx(), sr.cy()), Action::None) {
             return Err("the Snip toggle acted while snipping".into());
+        }
+        // The Text toggle switches in place (same capture); the Text key switches back.
+        let (_, tr) = items.iter().find(|(b, _)| *b == Btn::TextMode).copied().ok_or("no Text toggle")?;
+        ov.dev_msg(&g, WM_MOUSEMOVE, 0, tr.cx(), tr.cy());
+        ov.dev_msg(&g, WM_LBUTTONDOWN, 1, tr.cx(), tr.cy());
+        if !matches!(ov.dev_msg(&g, WM_LBUTTONUP, 0, tr.cx(), tr.cy()), Action::None) || !ov.is_text() {
+            return Err("the Text toggle did not switch to Text mode".into());
+        }
+        let (bar, _) = ov.dev_mode_bar(&g).ok_or("no mode bar in Text mode")?;
+        let crop = Rect::new(bar.x0 - 60.0 * s, mon.rect.y0, bar.x1 + 60.0 * s, bar.y1 + 70.0 * s).intersect(&mon.rect).unwrap();
+        ov.dev_scene(None, tr.center(), Tool::Arrow, Some(Btn::TextMode), false);
+        let (px, w, h) = ov.dev_frame(&g, crop.round()).map_err(|e| e.to_string())?;
+        save_png(&out.join("3d-mode-bar-text.png"), &px, w, h)?;
+        ov.dev_msg(&g, WM_KEYDOWN, b'X' as usize, probe.x, probe.y);
+        if ov.is_text() {
+            return Err("the Text key did not switch back to snipping".into());
         }
         // A rebound tool key picks its tool; the old letter does nothing.
         ov.dev_scene(None, probe, Tool::Arrow, None, false);
@@ -365,6 +388,54 @@ fn scenes(out: &Path, rep: &mut String) -> Result<(), String> {
             return Err("L did not pick the line".into());
         }
         let _ = writeln!(rep, "mode keys OK (Tab cycles and wraps, snip / record key and toggle ask to switch, rebound tool key)");
+
+        // Text mode: releasing an area asks for exactly its un-annotated pixels and keeps the
+        // overlay; the words that come back can be selected and copied.
+        ov.dev_scene(None, probe, Tool::Arrow, None, false);
+        ov.dev_msg(&g, WM_KEYDOWN, b'X' as usize, probe.x, probe.y);
+        let a = Pt::new((probe.x - 150.0).round(), (probe.y - 60.0).round());
+        ov.dev_msg(&g, WM_MOUSEMOVE, 0, a.x, a.y);
+        ov.dev_msg(&g, WM_LBUTTONDOWN, 1, a.x, a.y);
+        ov.dev_msg(&g, WM_MOUSEMOVE, 1, a.x + 300.0, a.y + 120.0);
+        let id = match ov.dev_msg(&g, WM_LBUTTONUP, 0, a.x + 300.0, a.y + 120.0) {
+            Action::Recognize { id, w: 300, h: 120, bgra, .. } if bgra.len() == 300 * 120 * 4 => id,
+            Action::Recognize { w, h, .. } => return Err(format!("Text mode asked to read {w}x{h}, not 300x120")),
+            _ => return Err("releasing an area in Text mode did not ask to read it".into()),
+        };
+        // As if recognition found two rows: "Release notes 0.1.5" / "Item  Qty" (a table row).
+        use crate::ocr::{Recognized, Sep, Word};
+        let word = |x: f32, y: f32, w: f32, t: &str, sep: Sep| Word { rect: Rect::xywh(x, y, w, 14.0), text: t.into(), sep };
+        let words = vec![
+            word(12.0, 20.0, 58.0, "Release", Sep::None),
+            word(76.0, 20.0, 40.0, "notes", Sep::Space),
+            word(122.0, 20.0, 36.0, "0.1.5", Sep::Space),
+            word(12.0, 60.0, 30.0, "Item", Sep::Newline),
+            word(180.0, 60.0, 26.0, "Qty", Sep::Tab),
+        ];
+        ov.text_ready(&g, crate::ocr::Outcome { id, result: Ok(Recognized { words }) });
+        let ws = ov.dev_words();
+        if ws.len() != 5 || ws[0].0.x0 != a.x + 12.0 {
+            return Err(format!("the words did not land on the area: {ws:?}"));
+        }
+        // Drag from "notes" to "Item": copies across the row break.
+        ov.dev_msg(&g, WM_MOUSEMOVE, 0, ws[1].0.cx(), ws[1].0.cy());
+        ov.dev_msg(&g, WM_LBUTTONDOWN, 1, ws[1].0.cx(), ws[1].0.cy());
+        ov.dev_msg(&g, WM_MOUSEMOVE, 1, ws[3].0.cx(), ws[3].0.cy());
+        ov.dev_msg(&g, WM_LBUTTONUP, 0, ws[3].0.cx(), ws[3].0.cy());
+        let crop = Rect::xywh(a.x - 40.0, a.y - 40.0, 380.0, 260.0).intersect(&mon.rect).unwrap_or(mon.rect).round();
+        let (px, w, h) = ov.dev_frame(&g, crop).map_err(|e| e.to_string())?;
+        save_png(&out.join("3e-text-words.png"), &px, w, h)?;
+        let cr = ov.dev_button(&g, Btn::TextCopy).ok_or("no Copy button in Text mode")?;
+        ov.dev_msg(&g, WM_MOUSEMOVE, 0, cr.cx(), cr.cy());
+        ov.dev_msg(&g, WM_LBUTTONDOWN, 1, cr.cx(), cr.cy());
+        match ov.dev_msg(&g, WM_LBUTTONUP, 0, cr.cx(), cr.cy()) {
+            Action::CopyText { text, rows: 2, .. } if text == "notes 0.1.5\r\nItem" => {}
+            Action::CopyText { text, rows, .. } => return Err(format!("copied {text:?} ({rows} rows), not the dragged words")),
+            _ => return Err("Copy in Text mode did not copy".into()),
+        }
+        ov.dev_set_text(false);
+        ov.dev_scene(None, probe, Tool::Arrow, None, false);
+        let _ = writeln!(rep, "text mode OK (toggle, key, release reads the area, words drag-select, Copy copies them)");
     }
 
     // --- Record mode: live screen (no frozen image), record bar, frame-rate menu, Enter,
@@ -387,6 +458,9 @@ fn scenes(out: &Path, rep: &mut String) -> Result<(), String> {
             1.0,
         ),
         ("6-toast-error.png", Kind::Error, "Saved, but the clipboard is busy", "Another app is holding the clipboard", 1.0),
+        ("6b-toast-reading-text.png", Kind::Working, "Reading text…", "548×192", 0.0),
+        ("6c-toast-text-copied.png", Kind::Success, "Copied 7 lines of text", "Release notes 0.1.5", 1.0),
+        ("6d-toast-no-text.png", Kind::Error, "No text found", "Nothing readable in English (United States)", 1.0),
     ] {
         let (px, w, h) = Toast::dev_render(&g, kind, title, detail, prog, ts).map_err(|e| e.to_string())?;
         save_png(&out.join(name), &px, w, h)?;
@@ -541,7 +615,13 @@ fn settings_scenes(g: &Gfx, out: &Path, rep: &mut String) -> Result<(), String> 
         toast_seconds: 2.2,
         ..Default::default()
     };
-    let mut model = Model::from_config(&cfg, true, Some(false), crate::updater::UpdateState::Available { version: "0.2.0".into(), can_install: true });
+    let mut model = Model::from_config(
+        &cfg,
+        true,
+        Some(false),
+        crate::updater::UpdateState::Available { version: "0.2.0".into(), can_install: true },
+        Some(Some("English (United States)".into())),
+    );
     model.folder = r"C:\Users\User\Pictures\Clack".into();
     model.recordings_folder = r"C:\Users\User\Videos\Clack".into();
     let t = Instant::now();

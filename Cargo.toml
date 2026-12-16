@@ -74,6 +74,12 @@ features = [
     "Win32_UI_Controls",
     "Win32_Media_MediaFoundation",
     "Win32_Networking_WinHttp",
+    "Win32_System_WinRT",
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
 ]
 
 [build-dependencies]

@@ -8,6 +8,11 @@
 //! rate, close). The mode bar's snip / record toggle switches an open overlay between the two
 //! (`switch_kind`; the app supplies the new capture).
 //!
+//! Text mode (`begin_text`, or the toggle's middle choice) looks like a snip but has no tools:
+//! releasing an area asks the app to recognize its text (`Action::Recognize`); the words come
+//! back with `text_ready`, show over the area and can be selected with the mouse, and Copy
+//! hands the chosen text over (`Action::CopyText`) and closes.
+//!
 //! State lives in overlay coordinates (physical pixels relative to the virtual-desktop
 //! origin); each window draws its own monitor's part. Every frame the scene is described as
 //! a list of elements (bounds + content hash) and only screens whose visible elements
@@ -37,6 +42,7 @@ use crate::crosshair::Crosshair;
 use crate::gfx::{layout_size, Align, Gfx, Surface, W_MEDIUM, W_SEMIBOLD};
 use crate::hotkey::Hotkey;
 use crate::icons::Icon;
+use crate::ocr;
 use crate::theme::{self, ACCENT};
 use crate::util::{ease_out_cubic, hiword, loword, Color, Pt, Rect};
 
@@ -64,9 +70,15 @@ pub enum Btn {
     Swatch(usize),
     Size(usize),
     Mode(Mode),
-    /// Mode bar toggle: snip a picture / record the screen.
+    /// Mode bar toggle: snip a picture / copy the text in an area / record the screen.
     Snip,
+    TextMode,
     Record,
+    /// Snip toolbar: copy the text in the selection (switches to Text mode).
+    CopyText,
+    /// Text mode toolbar: select every word / copy the selected (or all) text.
+    TextAll,
+    TextCopy,
     /// Record bar: start recording.
     RecStart,
     /// Record bar: frame-rate menu, and one of its choices.
@@ -108,6 +120,8 @@ pub struct Keys {
     pub snip_record: Option<Hotkey>,
     /// Opens the selected area in the image editor.
     pub edit: Option<Hotkey>,
+    /// Switches to Text mode; with an area selected, copies its text.
+    pub copy_text: Option<Hotkey>,
     /// Tool keys, in `TOOLS` order.
     pub tools: [Option<Hotkey>; TOOLS.len()],
 }
@@ -270,6 +284,18 @@ enum Drag {
     MoveAnnot { index: Option<usize>, start: Pt, shift: Pt, moved: bool, before: Vec<Annot> },
     /// Select tool: dragging a grip of annotation `index` (its shape was `orig`).
     Reshape { index: usize, grip: Grip, start: Pt, orig: Shape, moved: bool, before: Vec<Annot> },
+    /// Text mode: selecting words from `anchor` (index in reading order).
+    TextSelect { anchor: usize },
+}
+
+/// Text mode: what the area's text recognition has given.
+enum Reading {
+    None,
+    /// Asked for under `id`; the words show once it is back.
+    Busy { id: u64, area: Rect },
+    /// Word bounds in overlay coordinates.
+    Ready { area: Rect, text: ocr::Recognized },
+    Failed,
 }
 
 struct TextEdit {
@@ -323,9 +349,15 @@ pub enum Action {
     /// Record mode: start recording `region`. All rectangles in screen coordinates; `monitor`
     /// and `work` are the monitor the area lies on, `scale` its DPI scale.
     Record { region: Rect, monitor: Rect, work: Rect, scale: f32, fps: u32 },
-    /// Switch to recording (`record`) or to snipping; the app makes the capture the other
-    /// kind needs and calls `switch_kind`.
-    Switch { record: bool },
+    /// Text mode: recognize the text in these pixels (the area, un-annotated) and hand the
+    /// result back with `text_ready` under `id`. `scale`: DPI of the area's monitor.
+    Recognize { id: u64, bgra: Vec<u8>, w: u32, h: u32, scale: f32 },
+    /// Text mode: copy this text (`rows` rows); the overlay is closing. `anchor` and `scale`
+    /// place the toast.
+    CopyText { text: String, rows: usize, anchor: Rect, scale: f32 },
+    /// Switch to recording (`record`) or to snipping (`text`: in Text mode); the app makes the
+    /// capture the other kind needs and calls `switch_kind`.
+    Switch { record: bool, text: bool },
 }
 
 pub struct Overlay {
@@ -374,6 +406,13 @@ pub struct Overlay {
     mode: Mode,
     /// Picking the area of a screen recording (see the module docs).
     record: bool,
+    /// Text mode: an area's text goes to the clipboard (see the module docs).
+    ocr: bool,
+    reading: Reading,
+    read_seq: u64,
+    /// Selected words (anchor, focus; reading-order indices) and the word under the mouse.
+    word_sel: Option<(usize, usize)>,
+    hover_word: Option<usize>,
     rec_fps: u32,
     keys: Keys,
     /// Monitor the mode bar sits on (where the snip started).
@@ -444,6 +483,11 @@ impl Overlay {
             cfg_dim: 0.5,
             mode: Mode::from_id(&ui.mode),
             record: false,
+            ocr: false,
+            reading: Reading::None,
+            read_seq: 0,
+            word_sel: None,
+            hover_word: None,
             rec_fps: if REC_FPS.contains(&ui.rec_fps) { ui.rec_fps } else { 30 },
             keys: Keys::default(),
             bar_mon: Rect::default(),
@@ -566,6 +610,16 @@ impl Overlay {
     /// becomes visible so it appears fully formed.
     pub fn begin(&mut self, g: &Gfx, cap: Capture, cfg: &Config) -> Result<()> {
         self.record = false;
+        self.ocr = false;
+        self.clear_reading();
+        self.open(g, cap, cfg)
+    }
+
+    /// Shows the overlay in Text mode for a fresh capture.
+    pub fn begin_text(&mut self, g: &Gfx, cap: Capture, cfg: &Config) -> Result<()> {
+        self.record = false;
+        self.ocr = true;
+        self.clear_reading();
         self.open(g, cap, cfg)
     }
 
@@ -573,11 +627,59 @@ impl Overlay {
     /// `Capture::layout` (no image: the live screen shows through).
     pub fn begin_record(&mut self, g: &Gfx, cap: Capture, cfg: &Config) -> Result<()> {
         self.record = true;
+        self.ocr = false;
+        self.clear_reading();
         self.open(g, cap, cfg)
     }
 
     pub fn is_record(&self) -> bool {
         self.record
+    }
+
+    pub fn is_text(&self) -> bool {
+        self.ocr
+    }
+
+    /// Switches an open snip between snipping and Text mode (same capture). With an area
+    /// selected, Text mode copies its text right away.
+    pub fn set_text_mode(&mut self, g: &Gfx, text: bool) -> Action {
+        if !self.visible || self.closing.is_some() || self.record || self.ocr == text {
+            return Action::None;
+        }
+        self.ocr = text;
+        self.popover = false;
+        self.clear_reading();
+        if text && self.sel.is_some() {
+            return self.read_area(g);
+        }
+        self.invalidate();
+        Action::None
+    }
+
+    fn clear_reading(&mut self) {
+        self.reading = Reading::None;
+        self.word_sel = None;
+        self.hover_word = None;
+    }
+
+    /// The result of `read_area`'s request (a stale one, for an area since changed, is dropped).
+    pub fn text_ready(&mut self, g: &Gfx, out: ocr::Outcome) {
+        let Reading::Busy { id, area } = self.reading else { return };
+        if out.id != id || !self.visible || self.closing.is_some() {
+            return;
+        }
+        self.reading = match out.result {
+            Ok(mut text) => {
+                for w in &mut text.words {
+                    w.rect = w.rect.offset(area.x0, area.y0);
+                }
+                Reading::Ready { area, text }
+            }
+            Err(_) => Reading::Failed,
+        };
+        self.hover_word = self.word_at(self.mouse);
+        self.set_cursor(g);
+        self.invalidate();
     }
 
     /// The rebindable keys (set before showing; also updates the tooltips).
@@ -588,10 +690,14 @@ impl Overlay {
     /// Switches the open overlay between snipping and recording, keeping the selected area
     /// (clipped to one monitor for a recording; annotations don't carry over). `cap` is what
     /// the new kind needs: a fresh capture for a snip, `Capture::layout` for a recording.
-    pub fn switch_kind(&mut self, g: &Gfx, cap: Capture, record: bool) -> Result<()> {
+    /// Returns `Action::Text` when switching to Text mode with an area selected (its text is
+    /// copied right away, as the Text key does on a snip).
+    pub fn switch_kind(&mut self, g: &Gfx, cap: Capture, record: bool, text: bool) -> Result<Action> {
         if !self.visible || self.closing.is_some() || self.record == record {
-            return Ok(());
+            return Ok(Action::None);
         }
+        self.ocr = text && !record;
+        self.clear_reading();
         self.release_mouse();
         self.cancel_drag();
         self.commit_text();
@@ -630,7 +736,10 @@ impl Overlay {
         self.update_snap();
         self.update_loupe_color(g);
         self.invalidate();
-        Ok(())
+        if self.ocr && self.sel.is_some() {
+            return Ok(self.read_area(g));
+        }
+        Ok(Action::None)
     }
 
     /// Record mode: the monitor (screen coordinates) the recording will be on, as far as
@@ -917,6 +1026,17 @@ impl Overlay {
             seq.push(E::B(Btn::Fps, fps_w));
             seq.push(E::Sep);
             seq.push(E::B(Btn::Close, btn));
+        } else if self.ocr {
+            // Text mode: Select all | Copy · close.
+            let all_w = (self.text_w(g, "Select all", 13.0 * s) + 24.0 * s).round();
+            let widest = ["Copy all", "Copy", "Reading…", "No text found", "Can't read text"]
+                .iter()
+                .map(|l| self.text_w(g, l, 13.0 * s))
+                .fold(0.0, f32::max);
+            seq.push(E::B(Btn::TextAll, all_w));
+            seq.push(E::Sep);
+            seq.push(E::B(Btn::TextCopy, (btn + widest + 12.0 * s).round()));
+            seq.push(E::B(Btn::Close, btn));
         } else {
             for t in TOOLS {
                 seq.push(E::B(Btn::Tool(t), btn));
@@ -931,6 +1051,7 @@ impl Overlay {
             seq.push(E::B(Btn::Undo, btn));
             seq.push(E::B(Btn::Redo, btn));
             seq.push(E::Sep);
+            seq.push(E::B(Btn::CopyText, btn));
             if self.cfg_image_editor {
                 seq.push(E::B(Btn::Edit, btn));
             }
@@ -1077,7 +1198,7 @@ impl Overlay {
             widths.push((Btn::Mode(m), (12.0 * s + 18.0 * s + 8.0 * s + self.text_w(g, m.label(), 13.0 * s) + 14.0 * s).round()));
         }
         let modes_w: f32 = widths.iter().map(|(_, w)| *w).sum::<f32>() + gap * (MODES.len() as f32 - 1.0);
-        let kind_w = seg * 2.0 + inset * 2.0;
+        let kind_w = seg * 3.0 + inset * 2.0;
         let width = pad * 2.0 + kind_w + gap + sep + gap + modes_w + gap + sep + gap + btn;
         let height = btn + pad * 2.0;
         let rect = Rect::xywh((self.bar_mon.cx() - width * 0.5).round(), (self.bar_mon.y0 + 14.0 * s).round(), width, height);
@@ -1088,7 +1209,8 @@ impl Overlay {
         let kind = Rect::xywh(x, y, kind_w, btn);
         let inner = kind.inflate(-inset);
         items.push((Btn::Snip, Rect::xywh(inner.x0, inner.y0, seg, inner.h())));
-        items.push((Btn::Record, Rect::xywh(inner.x0 + seg, inner.y0, seg, inner.h())));
+        items.push((Btn::TextMode, Rect::xywh(inner.x0 + seg, inner.y0, seg, inner.h())));
+        items.push((Btn::Record, Rect::xywh(inner.x0 + seg * 2.0, inner.y0, seg, inner.h())));
         x += kind_w + gap;
         seps.push((x + sep * 0.5 - gap * 0.5).round() + 0.5);
         x += sep + gap;
@@ -1109,7 +1231,7 @@ impl Overlay {
             return None;
         }
         let s = self.bar_scale;
-        let w = 520.0 * s;
+        let w = 560.0 * s;
         Some(Rect::xywh(self.bar_mon.cx() - w * 0.5, self.bar_mon.y0 + 14.0 * s, w, 46.0 * s))
     }
 
@@ -1267,6 +1389,7 @@ impl Overlay {
             Drag::Button(_) => IDC_HAND,
             Drag::Select { .. } => IDC_CROSS,
             Drag::Draw => IDC_CROSS,
+            Drag::TextSelect { .. } => IDC_IBEAM,
             Drag::None => {
                 if self.closing.is_some() {
                     IDC_ARROW
@@ -1284,6 +1407,12 @@ impl Overlay {
                     IDC_SIZEALL
                 } else if let Some(h) = self.handle_at(p) {
                     handle_cursor(h)
+                } else if self.sel.is_some_and(|r| r.contains(p)) && self.ocr {
+                    if self.word_at(p).is_some() {
+                        IDC_IBEAM
+                    } else {
+                        IDC_ARROW
+                    }
                 } else if self.sel.is_some_and(|r| r.contains(p)) && self.record {
                     IDC_SIZEALL
                 } else if self.sel.is_some_and(|r| r.contains(p)) {
@@ -1461,7 +1590,16 @@ impl Overlay {
                     }
                 }
             }
+            Drag::TextSelect { anchor } => {
+                let anchor = *anchor;
+                if let Some(i) = self.nearest_word(p) {
+                    self.word_sel = Some((anchor, i));
+                }
+            }
             Drag::Button(_) | Drag::None => {
+                if self.ocr {
+                    self.hover_word = self.word_at(p);
+                }
                 let ht = if matches!(self.drag, Drag::None) && self.text.is_none() && self.sel.is_some_and(|r| r.contains(p)) {
                     self.grab_at(g, p)
                 } else {
@@ -1543,6 +1681,19 @@ impl Overlay {
             self.selected = None;
             self.drag = Drag::Select { start: p, moved: false };
             self.capture_mouse();
+            self.invalidate();
+            return Action::None;
+        }
+        if self.ocr {
+            // Text mode: a press on a word starts selecting words; elsewhere clears them.
+            match self.word_at(p) {
+                Some(i) => {
+                    self.word_sel = Some((i, i));
+                    self.drag = Drag::TextSelect { anchor: i };
+                    self.capture_mouse();
+                }
+                None => self.word_sel = None,
+            }
             self.invalidate();
             return Action::None;
         }
@@ -1646,6 +1797,11 @@ impl Overlay {
                     if first {
                         self.toolbar_at = Some(now());
                     }
+                    if self.ocr {
+                        // Text mode: read the area; its words show when they are back.
+                        self.update_snap();
+                        return self.read_area(g);
+                    }
                 }
             }
             Drag::Draw => {
@@ -1654,6 +1810,9 @@ impl Overlay {
                         self.push_annot(a);
                     }
                 }
+            }
+            Drag::Resize { orig, .. } | Drag::Move { orig, .. } if self.ocr && self.sel != Some(orig) => {
+                action = self.read_area(g);
             }
             Drag::Button(b) => {
                 self.pressed = None;
@@ -1766,12 +1925,16 @@ impl Overlay {
                 self.mode = m;
                 self.update_snap();
             }
-            Btn::Snip | Btn::Record => {
-                let record = b == Btn::Record;
+            Btn::Snip | Btn::TextMode | Btn::Record => {
+                let (record, text) = (b == Btn::Record, b == Btn::TextMode);
                 if record != self.record {
-                    return Action::Switch { record };
+                    return Action::Switch { record, text };
                 }
+                return self.set_text_mode(g, text);
             }
+            Btn::CopyText => return self.set_text_mode(g, true),
+            Btn::TextAll => self.select_all_words(),
+            Btn::TextCopy => return self.copy_text_action(g),
             Btn::RecStart => return self.record_action(),
             Btn::Fps => self.popover = !self.popover,
             Btn::FpsOpt(f) => {
@@ -1802,7 +1965,14 @@ impl Overlay {
 
         let key = vk.0 as u32;
         if self.keys.snip_record.is_some_and(|k| k.matches(key, ctrl, shift, alt)) {
-            return (true, Action::Switch { record: !self.record });
+            return (true, Action::Switch { record: !self.record, text: false });
+        }
+        if self.keys.copy_text.is_some_and(|k| k.matches(key, ctrl, shift, alt)) {
+            // Toggles snip / Text mode, keeping the area (whose text is then read).
+            if self.record {
+                return (true, Action::Switch { record: false, text: true });
+            }
+            return (true, self.set_text_mode(g, !self.ocr));
         }
         if !self.record && self.keys.edit.is_some_and(|k| k.matches(key, ctrl, shift, alt)) {
             return (true, self.edit_action(g));
@@ -1820,6 +1990,23 @@ impl Overlay {
             }
         }
 
+        if self.ocr && self.sel.is_some() {
+            match vk {
+                VK_RETURN => return (true, self.copy_text_action(g)),
+                _ if ctrl && vk == VK_C => return (true, self.copy_text_action(g)),
+                _ if ctrl && vk == VK_A => {
+                    self.select_all_words();
+                    self.invalidate();
+                    return (true, Action::None);
+                }
+                VK_ESCAPE if self.word_sel.is_some() => {
+                    self.word_sel = None;
+                    self.invalidate();
+                    return (true, Action::None);
+                }
+                _ => {}
+            }
+        }
         let arrow = matches!(vk, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN);
         if self.record && vk == VK_RETURN {
             return (true, self.record_action());
@@ -1855,6 +2042,9 @@ impl Overlay {
                     self.sel = Some(r);
                     self.drag = Drag::None;
                     self.update_snap();
+                    if self.ocr {
+                        return (true, self.read_area(g));
+                    }
                 }
             }
             VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if !alt => {
@@ -1874,6 +2064,9 @@ impl Overlay {
                     } else {
                         r.offset(dx, dy).clamp_into(&b)
                     });
+                    if self.ocr {
+                        return (true, self.read_area(g));
+                    }
                 } else {
                     // Nudge the cursor for pixel-precise starts.
                     let mut pt = POINT::default();
@@ -2308,6 +2501,141 @@ impl Overlay {
         Ok((px, w, h))
     }
 
+    /// Text mode: asks for the area's text (after it is drawn, resized or moved, or Text mode is
+    /// switched on with an area). The words show once `text_ready` brings them.
+    fn read_area(&mut self, g: &Gfx) -> Action {
+        self.clear_reading();
+        let (Some(sel), Some(cap), Some(shot)) = (self.sel, self.cap.as_ref(), self.shot.as_ref()) else {
+            return Action::None;
+        };
+        let r = sel.round();
+        let scale = cap.monitor_at(r.center()).scale;
+        let (w, h) = (r.w().max(1.0) as u32, r.h().max(1.0) as u32);
+        let bgra = match g.render_offscreen(w, h, || unsafe {
+            g.ctx.SetTransform(&Matrix3x2::translation(-r.x0, -r.y0));
+            g.ctx.DrawBitmap(shot, Some(&r.d2d()), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&r.d2d()), None);
+        }) {
+            Ok(px) => px,
+            Err(e) => {
+                crate::app::report_error(&format!("Reading the selected area failed: {e}"));
+                return Action::None;
+            }
+        };
+        self.read_seq += 1;
+        self.reading = Reading::Busy { id: self.read_seq, area: r };
+        self.invalidate();
+        Action::Recognize { id: self.read_seq, bgra, w, h, scale }
+    }
+
+    /// The recognized words of the current area, once they are back.
+    fn words(&self) -> Option<&ocr::Recognized> {
+        match &self.reading {
+            Reading::Ready { area, text } if self.ocr && self.sel.map(|s| s.round()) == Some(*area) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The word under `p` (its box grown a little).
+    fn word_at(&self, p: Pt) -> Option<usize> {
+        let s = self.scale();
+        self.words()?.words.iter().position(|w| w.rect.inflate(3.0 * s).contains(p))
+    }
+
+    /// The word a drag over `p` reaches: on the nearest row, the nearest word along it (so
+    /// dragging over the gaps between words and rows keeps selecting).
+    fn nearest_word(&self, p: Pt) -> Option<usize> {
+        let span = |p: f32, a: f32, b: f32| if p < a { a - p } else if p > b { p - b } else { 0.0 };
+        let key = |w: &ocr::Word| span(p.y, w.rect.y0, w.rect.y1) * 1000.0 + span(p.x, w.rect.x0, w.rect.x1);
+        self.words()?.words.iter().enumerate().min_by(|(_, a), (_, b)| key(a).total_cmp(&key(b))).map(|(i, _)| i)
+    }
+
+    fn select_all_words(&mut self) {
+        if let Some(n) = self.words().map(|t| t.words.len()).filter(|n| *n > 0) {
+            self.word_sel = Some((0, n - 1));
+        }
+    }
+
+    /// Text mode: copies the selected words (all when none are) and closes.
+    fn copy_text_action(&mut self, g: &Gfx) -> Action {
+        let Some(text) = self.words().filter(|t| !t.words.is_empty()) else {
+            return Action::None;
+        };
+        let (a, b) = self.word_sel.map(|(x, y)| (x.min(y), x.max(y))).unwrap_or((0, text.words.len() - 1));
+        let (copied, rows) = (text.text(a, b), text.rows(a, b));
+        let (Some(sel), Some(cap)) = (self.sel, self.cap.as_ref()) else { return Action::None };
+        let (ox, oy) = (cap.origin_x as f32, cap.origin_y as f32);
+        let scale = cap.monitor_at(sel.center()).scale;
+        let anchor = self.toolbar(g).map(|t| t.rect).unwrap_or(Rect::new(sel.cx(), sel.y1, sel.cx(), sel.y1)).offset(ox, oy);
+        self.drag = Drag::None;
+        self.popover = false;
+        self.start_close();
+        Action::CopyText { text: copied, rows, anchor, scale }
+    }
+
+    /// Text mode: the copy button's label (one width fits them all, so the bar never shifts).
+    fn copy_label(&self) -> &'static str {
+        match &self.reading {
+            Reading::Busy { .. } => "Reading…",
+            Reading::Failed => "Can't read text",
+            Reading::Ready { text, .. } if text.words.is_empty() => "No text found",
+            _ if self.word_sel.is_some() => "Copy",
+            _ => "Copy all",
+        }
+    }
+
+    /// What the words layer shows, for change detection.
+    fn reading_key(&self) -> (u64, u8, usize, Option<(usize, usize)>, Option<usize>) {
+        let (state, n) = match &self.reading {
+            Reading::None => (0, 0),
+            Reading::Busy { .. } => (1, 0),
+            Reading::Ready { text, .. } => (2, text.words.len()),
+            Reading::Failed => (3, 0),
+        };
+        (self.read_seq, state, n, self.word_sel, self.hover_word)
+    }
+
+    /// Text mode: dims the area a little and lifts the text out of it, a phrase at a time (the
+    /// words of a line up to a tab or a row break), so what can be selected stands out; selected
+    /// words get the accent, joined across a line's spaces.
+    fn draw_words(&self, g: &Gfx, shot: Option<&ID2D1Bitmap1>, text: &ocr::Recognized, area: Rect, s: f32) {
+        let ws = &text.words;
+        if ws.is_empty() {
+            return;
+        }
+        g.fill_rect(area, Color::hexa(0, 0.32));
+        let pad = (2.0 * s).round();
+        // Phrases: (first, last) word.
+        let mut phrases: Vec<(usize, usize)> = Vec::new();
+        for (i, w) in ws.iter().enumerate() {
+            match phrases.last_mut() {
+                Some((_, last)) if matches!(w.sep, ocr::Sep::Space | ocr::Sep::None) && i > 0 => *last = i,
+                _ => phrases.push((i, i)),
+            }
+        }
+        let bounds = |(a, b): (usize, usize)| ws[a..=b].iter().fold(ws[a].rect, |r, w| r.union(&w.rect)).inflate(pad).round();
+        if let Some(shot) = shot {
+            for &ph in &phrases {
+                let r = bounds(ph);
+                unsafe {
+                    g.ctx.DrawBitmap(shot, Some(&r.d2d()), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&r.d2d()), None);
+                }
+            }
+        }
+        // The selection: one fill per phrase it covers (overlapping fills would stripe).
+        if let Some((a, b)) = self.word_sel.map(|(x, y)| (x.min(y), x.max(y))) {
+            for &(p0, p1) in &phrases {
+                let (lo, hi) = (p0.max(a), p1.min(b));
+                if lo <= hi {
+                    g.fill_rect(bounds((lo, hi)), ACCENT.alpha(0.4));
+                }
+            }
+        }
+        for &ph in &phrases {
+            let hovered = self.hover_word.is_some_and(|h| h >= ph.0 && h <= ph.1);
+            g.stroke_rrect(bounds(ph).inflate(0.5), 3.0 * s, 1.0, Color::hexa(0xFFFFFF, if hovered { 0.95 } else { 0.5 }));
+        }
+    }
+
     /// Extracts the un-annotated selection pixels + translated live annotations for the image editor.
     fn edit_action(&mut self, g: &Gfx) -> Action {
         if self.record || !self.cfg_image_editor {
@@ -2388,6 +2716,7 @@ impl Overlay {
         let bound = match b {
             Btn::Mode(_) => self.keys.mode_next,
             Btn::Snip | Btn::Record => self.keys.snip_record,
+            Btn::TextMode | Btn::CopyText => self.keys.copy_text,
             Btn::Edit => self.keys.edit,
             Btn::Tool(t) => self.keys.tool(t),
             _ => return (label, key.to_string()),
@@ -2421,7 +2750,7 @@ impl Overlay {
             }
             let current = self.current.as_ref().map(|a| a.summary());
             let text = self.text.as_ref().map(|t| (t.text().to_string(), t.caret, self.caret_on, t.annot.summary()));
-            v.push((r, hash((3u8, self.annot_version, current, text, self.selected))));
+            v.push((r, hash((3u8, self.annot_version, current, text, self.selected, self.reading_key()))));
         }
         if self.loupe_visible() {
             if let Some(lr) = self.loupe_bounds() {
@@ -2440,11 +2769,11 @@ impl Overlay {
                 let anim = self.toolbar_at.map(|a| (secs(a) / TOOLBAR_IN * 50.0).min(50.0) as i32);
                 let state = (self.hover, self.pressed, self.tool, self.color, self.size, self.popover, self.rec_fps);
                 let undo = (self.history.is_empty(), self.future.is_empty());
-                v.push((area, hash((5u8, rk(tb.rect), state, undo, self.tooltip_on(), anim))));
+                v.push((area, hash((5u8, rk(tb.rect), state, undo, self.tooltip_on(), anim, self.reading_key()))));
             }
             if let Some(bar) = self.mode_bar(g) {
                 let area = bar.rect.inflate(16.0 * self.bar_scale).union(&bar.rect.inflate(48.0 * self.bar_scale));
-                v.push((area, hash((6u8, rk(bar.rect), self.mode, self.record, self.hover, self.pressed, self.tooltip_on()))));
+                v.push((area, hash((6u8, rk(bar.rect), self.mode, self.record, self.ocr, self.hover, self.pressed, self.tooltip_on()))));
             }
             if let Some(t) = self.size_flash {
                 let a = ((1.0 - (secs(t) / 0.7).clamp(0.0, 1.0)) * 100.0) as i32;
@@ -2591,6 +2920,9 @@ impl Overlay {
             if let Some(a) = self.selected.filter(|_| self.text.is_none()).and_then(|i| self.annots.get(i)) {
                 self.draw_selected(g, a, s);
             }
+            if let Some(text) = self.words().filter(|_| !matches!(self.drag, Drag::Select { moved: true, .. })) {
+                self.draw_words(g, shot, text, r, s);
+            }
             g.pop_clip();
 
             // Crisp 1px border just outside the area, with a dark halo for contrast.
@@ -2724,13 +3056,18 @@ impl Overlay {
             g.line(Pt::new(*x, bar.rect.y0 + 12.0 * s), Pt::new(*x, bar.rect.y1 - 12.0 * s), 1.0, theme::SEPARATOR);
         }
         let brad = 7.0 * s;
-        // Snip / record: a segmented control, so it reads as "what" next to the modes' "how".
+        // Snip / text / record: a segmented control, so it reads as "what" next to the modes'
+        // "how".
         g.fill_rrect(bar.kind, brad, theme::HOVER);
         for (b, r) in &bar.items {
             let hovered = self.hover == Some(*b);
             let pressed = self.pressed == Some(*b) && hovered;
-            if matches!(b, Btn::Snip | Btn::Record) {
-                let on = (*b == Btn::Record) == self.record;
+            if matches!(b, Btn::Snip | Btn::TextMode | Btn::Record) {
+                let on = match b {
+                    Btn::Record => self.record,
+                    Btn::TextMode => self.ocr,
+                    _ => !self.record && !self.ocr,
+                };
                 let rad = brad - 2.0 * s;
                 if on {
                     g.fill_rrect(*r, rad, Color::hexa(0xFFFFFF, 0.16));
@@ -2742,6 +3079,8 @@ impl Overlay {
                 let fg = if on || hovered { theme::TEXT } else { theme::TEXT_DIM };
                 if *b == Btn::Snip {
                     g.icon(Icon::Camera, r.center(), 18.0 * s, fg);
+                } else if *b == Btn::TextMode {
+                    g.icon(Icon::TextScan, r.center(), 18.0 * s, fg);
                 } else {
                     g.icon(Icon::Video, r.center(), 18.0 * s, fg);
                     if on {
@@ -2827,6 +3166,34 @@ impl Overlay {
                 g.text(label, Rect::new(r.x0 + 30.0 * s, r.y0, r.x1, r.y1), 13.0 * s, W_SEMIBOLD, Color::hex(0xFFFFFF), Align::Left);
                 continue;
             }
+            if *b == Btn::TextCopy {
+                let ready = self.words().is_some_and(|t| !t.words.is_empty());
+                let bg = if !ready {
+                    theme::HOVER
+                } else if pressed {
+                    ACCENT.alpha(0.85)
+                } else if hovered {
+                    theme::ACCENT_HOVER
+                } else {
+                    ACCENT
+                };
+                g.fill_rrect(*r, brad, bg);
+                let fg = if ready { Color::hex(0xFFFFFF) } else { theme::TEXT_DIM };
+                g.icon(Icon::Copy, Pt::new(r.x0 + 17.0 * s, r.cy()), 17.0 * s, fg);
+                g.text(self.copy_label(), Rect::new(r.x0 + 30.0 * s, r.y0, r.x1, r.y1), 13.0 * s, W_SEMIBOLD, fg, Align::Left);
+                continue;
+            }
+            if *b == Btn::TextAll {
+                let ready = self.words().is_some_and(|t| !t.words.is_empty());
+                if ready && pressed {
+                    g.fill_rrect(*r, brad, theme::PRESSED);
+                } else if ready && hovered {
+                    g.fill_rrect(*r, brad, theme::HOVER);
+                }
+                let fg = if ready { theme::TEXT } else { theme::TEXT.alpha(0.3) };
+                g.text("Select all", *r, 13.0 * s, W_SEMIBOLD, fg, Align::Center);
+                continue;
+            }
             if *b == Btn::Fps {
                 if self.popover || pressed {
                     g.fill_rrect(*r, brad, theme::PRESSED);
@@ -2866,6 +3233,7 @@ impl Overlay {
                 }
                 Btn::Undo => g.icon(Icon::Undo, c, icon, fg),
                 Btn::Redo => g.icon(Icon::Redo, c, icon, fg),
+                Btn::CopyText => g.icon(Icon::TextScan, c, icon, fg),
                 Btn::Edit => g.icon(Icon::Edit, c, icon, fg),
                 Btn::Save => g.icon(Icon::Save, c, icon, fg),
                 Btn::Close => g.icon(Icon::Close, c, icon, fg),
@@ -3091,7 +3459,11 @@ fn tooltip_fixed(b: Btn) -> (&'static str, &'static str) {
         Btn::Close => ("Close", "Esc"),
         Btn::Mode(m) => (m.hint(), ""),
         Btn::Snip => ("Snip a picture", ""),
+        Btn::TextMode => ("Copy the text in an area", ""),
         Btn::Record => ("Record a GIF or video", ""),
+        Btn::CopyText => ("Copy the text", ""),
+        Btn::TextAll => ("Select all the text", "Ctrl+A"),
+        Btn::TextCopy => ("Copy the selected text, or all of it", "Ctrl+C"),
         Btn::RecStart => ("Start recording", "Enter"),
         Btn::Fps => ("Frame rate", ""),
         Btn::Swatch(_) | Btn::Size(_) | Btn::FpsOpt(_) => ("", ""),
@@ -3165,6 +3537,11 @@ impl Overlay {
         self.popover = false;
     }
 
+    /// Text mode on or off, as the toggle sets it.
+    pub fn dev_set_text(&mut self, on: bool) {
+        self.ocr = on;
+    }
+
     pub fn dev_mode(&mut self, mode: Mode) {
         self.mode = mode;
         self.update_snap();
@@ -3225,6 +3602,11 @@ impl Overlay {
     }
 
     /// A toolbar button's rectangle.
+    /// Text mode: the recognized words (overlay coordinates) once they are back.
+    pub fn dev_words(&self) -> Vec<(Rect, String)> {
+        self.words().map(|t| t.words.iter().map(|w| (w.rect, w.text.clone())).collect()).unwrap_or_default()
+    }
+
     pub fn dev_button(&self, g: &Gfx, b: Btn) -> Option<Rect> {
         self.toolbar(g)?.items.iter().find(|(x, _)| *x == b).map(|(_, r)| *r)
     }

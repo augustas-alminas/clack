@@ -25,6 +25,7 @@ mod icons;
 mod imageio;
 mod imgedit;
 mod mp4;
+mod ocr;
 mod overlay;
 mod pngfast;
 mod quant;
@@ -54,6 +55,7 @@ Usage:
   clack                Start in the tray (or open Settings if already running)
   clack --snip         Start a snip (bind to any key in your keyboard or macro tool)
   clack --screen       Save and copy the monitor under the cursor, no overlay
+  clack --text         Select an area and copy the text in it
   clack --record       Show or hide the recording area picker (while recording: discard)
   clack --record-start Start recording the selected area, or stop and keep a recording
   clack --settings     Open the Settings window
@@ -63,6 +65,7 @@ Usage:
 In the overlay:
   Drag              Select an area (click = snap to window or screen)
   Tab / Shift+Tab   Area, Window, Screen   Ctrl+R  Switch snip / record
+  Ctrl+T            Switch to text; with an area selected, copy its text
   Ctrl+E            Open in image editor
   Ctrl+C / Enter    Save PNG and copy the file to the clipboard
   Ctrl+S            Save only          Esc     Close
@@ -82,6 +85,7 @@ fn main() {
         "" => app::Start::Normal,
         "snip" | "s" => app::Start::Snip,
         "screen" | "fullscreen" => app::Start::Screen,
+        "text" | "ocr" => app::Start::Text,
         "record" | "rec" => app::Start::Record,
         "record-start" | "rec-start" | "record-stop" => app::Start::RecordStart,
         "settings" | "config" => app::Start::Settings,
@@ -155,6 +159,7 @@ fn main() {
             app::Start::Background => return,
             app::Start::Snip => app::CMD_SNIP,
             app::Start::Screen => app::CMD_SCREEN,
+            app::Start::Text => app::CMD_TEXT,
             app::Start::Record => app::CMD_RECORD,
             app::Start::RecordStart => app::CMD_RECORD_START,
             app::Start::RecordPicker => app::CMD_RECORD_PICKER,

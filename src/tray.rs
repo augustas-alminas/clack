@@ -147,10 +147,12 @@ pub const ID_UPDATE: usize = 7;
 pub const ID_QUIT: usize = 9;
 pub const ID_EDIT_CLIPBOARD: usize = 10;
 pub const ID_OPEN_IMAGE: usize = 11;
+pub const ID_TEXT: usize = 12;
 
 pub struct MenuInfo {
     pub hotkey: String,
     pub screen_hotkey: String,
+    pub text_hotkey: String,
     pub record_hotkey: String,
     pub record_start_hotkey: String,
     /// A recording is running: the Record item stops it.
@@ -175,6 +177,7 @@ pub fn show_menu(hwnd: HWND, at: POINT, info: &MenuInfo) -> usize {
         let with_key = |label: &str, key: &str| if key.trim().is_empty() { label.to_string() } else { format!("{label}\t{key}") };
         add(ID_SNIP, &with_key("Snip", &info.hotkey));
         add(ID_SCREEN, &with_key("Capture screen", &info.screen_hotkey));
+        add(ID_TEXT, &with_key("Copy text", &info.text_hotkey));
         if info.recording {
             add(ID_RECORD, &with_key("Stop recording", &info.record_start_hotkey));
         } else {
