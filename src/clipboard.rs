@@ -229,11 +229,15 @@ pub fn get_text(owner: HWND) -> Option<String> {
 
 /// Plain text (text box copy/cut).
 pub fn set_text(owner: HWND, text: &str) -> bool {
+    text_payload(text).is_some_and(|mut p| p.publish(owner))
+}
+
+/// Plain text as a payload, to publish (and retry while the clipboard is busy) later.
+pub fn text_payload(text: &str) -> Option<Payload> {
     let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
     let bytes: Vec<u8> = wide.iter().flat_map(|c| c.to_le_bytes()).collect();
-    let Some(h) = alloc(&bytes) else { return false };
-    let mut p = Payload { items: vec![(CF_UNICODETEXT.0 as u32, h)] };
-    p.publish(owner)
+    let h = alloc(&bytes)?;
+    Some(Payload { items: vec![(CF_UNICODETEXT.0 as u32, h)] })
 }
 
 /// Copies a sub-region image patch (in-editor Cut / Copy) as `"PNG"` + `CF_DIB`.

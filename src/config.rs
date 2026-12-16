@@ -16,6 +16,9 @@ pub struct Config {
     /// Global hotkey that saves and copies the monitor under the cursor, no overlay.
     /// Empty = off.
     pub screen_hotkey: String,
+    /// Global hotkey that opens the overlay in Text mode (copy the text in an area).
+    /// Empty = off.
+    pub text_hotkey: String,
     /// Global hotkey that shows / hides the recording area picker (while recording: stop and
     /// discard). Empty = off.
     pub record_hotkey: String,
@@ -29,6 +32,9 @@ pub struct Config {
     pub snip_record_key: String,
     /// Key inside the overlay that opens the selection in the image editor. Empty = off.
     pub edit_key: String,
+    /// Key inside the overlay that switches to Text mode, or copies the selected area's text.
+    /// Empty = off.
+    pub copy_text_key: String,
     /// Tool keys inside the overlay. Empty = off.
     pub move_key: String,
     pub select_key: String,
@@ -67,11 +73,13 @@ impl Default for Config {
         Self {
             hotkey: "Win+Shift+A".into(),
             screen_hotkey: String::new(),
+            text_hotkey: String::new(),
             record_hotkey: String::new(),
             record_start_hotkey: String::new(),
             mode_key: "Tab".into(),
             snip_record_key: "Ctrl+R".into(),
             edit_key: "Ctrl+E".into(),
+            copy_text_key: "Ctrl+T".into(),
             move_key: Tool::Crop.key().to_string(),
             select_key: Tool::Select.key().to_string(),
             pen_key: Tool::Pen.key().to_string(),
@@ -109,6 +117,10 @@ hotkey = "Win+Shift+A"
 # Leave empty to turn off.
 screen_hotkey = ""
 
+# Global shortcut that opens the overlay to copy the text in an area (text recognition by
+# Windows, in the languages installed for it). Leave empty to turn off.
+text_hotkey = ""
+
 # Screen recording shortcuts. The first shows or hides the area picker (while recording, stops
 # and discards); the second starts recording the selected area (while recording, stops and keeps).
 # Leave empty to turn off.
@@ -116,11 +128,13 @@ record_hotkey = ""
 record_start_hotkey = ""
 
 # Keys inside the overlay. The first cycles Area, Window and Screen (add Shift to go back);
-# the second switches between snipping and recording; the third opens the image editor.
+# the second switches between snipping and recording; the third opens the image editor; the
+# fourth switches to copying text (with an area selected: copies its text).
 # Leave empty to turn off.
 mode_key = "Tab"
 snip_record_key = "Ctrl+R"
 edit_key = "Ctrl+E"
+copy_text_key = "Ctrl+T"
 
 # Tool keys inside the overlay. Leave empty to turn one off.
 move_key = "V"
@@ -223,6 +237,10 @@ impl Config {
         if !has_edit && c.overlay_keys_except("edit_key").any(|k| k.trim().eq_ignore_ascii_case(c.edit_key.trim())) {
             c.edit_key.clear();
         }
+        let has_copy_text = table.as_ref().is_some_and(|t| t.contains_key("copy_text_key"));
+        if !has_copy_text && c.overlay_keys_except("copy_text_key").any(|k| k.trim().eq_ignore_ascii_case(c.copy_text_key.trim())) {
+            c.copy_text_key.clear();
+        }
         Ok(c)
     }
 
@@ -232,6 +250,7 @@ impl Config {
             ("mode_key", &self.mode_key),
             ("snip_record_key", &self.snip_record_key),
             ("edit_key", &self.edit_key),
+            ("copy_text_key", &self.copy_text_key),
             ("move_key", &self.move_key),
             ("select_key", &self.select_key),
             ("pen_key", &self.pen_key),
@@ -438,6 +457,15 @@ mod tests {
         assert_eq!(Config::parse(r#"pen_key = "Q""#).unwrap().edit_key, "Ctrl+E");
         let both = ["snip_record_key = \"Ctrl+E\"", "edit_key = \"Ctrl+E\""].join("\n");
         assert_eq!(Config::parse(&both).unwrap().edit_key, "Ctrl+E");
+    }
+
+    #[test]
+    fn copy_text_key_never_takes_ctrl_t_from_an_older_config() {
+        let c = Config::parse(r#"pen_key = "Ctrl+T""#).unwrap();
+        assert_eq!((c.pen_key.as_str(), c.copy_text_key.as_str()), ("Ctrl+T", ""));
+        assert_eq!(Config::parse(r#"pen_key = "Q""#).unwrap().copy_text_key, "Ctrl+T");
+        // The global Copy text shortcut starts off.
+        assert_eq!(Config::default().text_hotkey, "");
     }
 
     #[test]

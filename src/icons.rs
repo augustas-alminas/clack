@@ -65,9 +65,11 @@ pub enum Icon {
     Lock,
     Unlock,
     Duplicate,
+    /// Text inside scan corners: recognize the text in an area.
+    TextScan,
 }
 
-const ALL: [Icon; 54] = [
+const ALL: [Icon; 55] = [
     Icon::Crop,
     Icon::Select,
     Icon::Pen,
@@ -122,6 +124,7 @@ const ALL: [Icon; 54] = [
     Icon::Lock,
     Icon::Unlock,
     Icon::Duplicate,
+    Icon::TextScan,
 ];
 
 /// (path data, filled?)
@@ -182,6 +185,15 @@ fn def(icon: Icon) -> &'static [(&'static str, bool)] {
         Icon::Contrast => &[("M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18z", false), ("M12 3a9 9 0 0 1 0 18z", true)],
         Icon::Power => &[("M12 3v8.5", false), ("M7.4 6.6a7.5 7.5 0 1 0 9.2 0", false)],
         Icon::Clock => &[("M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18z", false), ("M12 7.5V12l3 2", false)],
+        Icon::TextScan => &[
+            ("M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8", false),
+            ("M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8", false),
+            ("M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16", false),
+            ("M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16", false),
+            ("M8.5 9h7", false),
+            ("M8.5 12h7", false),
+            ("M8.5 15h4.5", false),
+        ],
         Icon::Area => &[
             ("M4 8V5a1 1 0 0 1 1-1h3", false),
             ("M16 4h3a1 1 0 0 1 1 1v3", false),

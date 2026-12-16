@@ -546,6 +546,18 @@ impl SettingsWindow {
             };
             shortcuts.push(Row::new(Icon::WinLogo, "Win+Shift+S", vec![(line.into(), Line::Normal)], Kind::Screenclip));
         }
+        // Copy text: which language Windows reads, or how to get one.
+        let mut text_desc = hk_desc(Slot::Text, "Select an area and copy the text in it");
+        if !self.errors.contains_key(&Slot::Text) && self.recording != Some(Slot::Text) {
+            match &m.ocr_language {
+                Some(Some(lang)) => text_desc.push((format!("Reads {lang} · more in Windows language settings"), Line::Normal)),
+                Some(None) => text_desc.push((
+                    "No text recognition language: add one in Windows language settings".into(),
+                    Line::Error,
+                )),
+                None => {}
+            }
+        }
         shortcuts.extend([
             Row::new(
                 Icon::Monitor,
@@ -553,6 +565,7 @@ impl SettingsWindow {
                 hk_desc(Slot::Screen, "Save and copy the monitor under the cursor without the overlay"),
                 Kind::Hotkey(Slot::Screen),
             ),
+            Row::new(Icon::TextScan, "Copy text", text_desc, Kind::Hotkey(Slot::Text)),
             Row::new(
                 Icon::Video,
                 "Record",
@@ -569,7 +582,7 @@ impl SettingsWindow {
         shortcuts.push(Row::new(
             Icon::Keyboard,
             "Overlay keys",
-            vec![("Keys for the tools, capture modes and snip / record inside the overlay".into(), Line::Normal)],
+            vec![("Keys for the tools, capture modes and snip / text / record inside the overlay".into(), Line::Normal)],
             Kind::Link(View::OverlayKeys),
         ));
         vec![
@@ -652,6 +665,12 @@ impl SettingsWindow {
                 "Switch snip / record",
                 hk_desc(Slot::SnipRecord, "Switch between snipping and recording, keeping the selected area"),
                 Kind::Hotkey(Slot::SnipRecord),
+            ),
+            Row::new(
+                Icon::TextScan,
+                "Switch to text / copy text",
+                hk_desc(Slot::CopyText, "Switch to copying text; with an area selected, copy the text in it"),
+                Kind::Hotkey(Slot::CopyText),
             ),
         ];
         // Only while the image editor is turned on (Settings › Snipping overlay).
@@ -2233,6 +2252,8 @@ impl SettingsWindow {
         Some(match name {
             "snip" => Id::Hotkey(Slot::Snip),
             "screen" => Id::Hotkey(Slot::Screen),
+            "text" => Id::Hotkey(Slot::Text),
+            "copy-text-key" => Id::Hotkey(Slot::CopyText),
             "record" => Id::Hotkey(Slot::Record),
             "record-start" => Id::Hotkey(Slot::RecordStart),
             "clear" => Id::Clear(Slot::Screen),

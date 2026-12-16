@@ -30,6 +30,7 @@ use crate::gfx::Gfx;
 use crate::hotkey::{self, Hotkey};
 use crate::imageio::{self, ImageBuf};
 use crate::imgedit::{self, Format as ImgFormat, ImageEditor, ImgEditorAction};
+use crate::ocr;
 use crate::overlay::{self, Action, Overlay};
 use crate::recbar::{self, RecAction, RecUi};
 use crate::recfile::{Codec, Recording};
@@ -59,6 +60,7 @@ pub const CMD_SCREEN: usize = 4;
 pub const CMD_RECORD: usize = 5;
 pub const CMD_RECORD_START: usize = 6;
 pub const CMD_RECORD_PICKER: usize = 7;
+pub const CMD_TEXT: usize = 8;
 
 const TIMER_CONFIG: usize = 10;
 const TIMER_CLIPBOARD: usize = 11;
@@ -101,7 +103,7 @@ fn slot_id(slot: Slot) -> i32 {
     slot_index(slot) as i32 + 1
 }
 
-const SLOTS: [Slot; 4] = settings::SLOTS;
+const SLOTS: [Slot; 5] = settings::SLOTS;
 
 /// Screen rectangle as integer RECT.
 fn rect_i(r: Rect) -> RECT {
@@ -135,8 +137,12 @@ struct PendingClip {
     payload: Payload,
     tries: u32,
     job: u64,
-    path: PathBuf,
+    /// The saved file (snips); `None` for copied text.
+    path: Option<PathBuf>,
     detail: String,
+    /// Toast title once the clipboard took it, and when it stayed busy.
+    done: String,
+    busy: String,
 }
 
 pub struct App {
@@ -154,6 +160,8 @@ pub struct App {
     hotkey_errors: [Option<String>; ALL_SLOTS.len()],
     job_seq: u64,
     pending_clip: Option<PendingClip>,
+    /// The OCR language, once probed (`Some(None)`: none installed).
+    ocr_language: Option<Option<String>>,
     tray: Tray,
     dup: Duplicator,
     /// Recorder prepared (or running) for a screen recording, and the monitor it is armed on.
@@ -186,6 +194,8 @@ pub enum Start {
     Snip,
     /// Started via --screen: capture the monitor under the cursor right away.
     Screen,
+    /// Started via --text: select an area and copy its text right away.
+    Text,
     /// Started via --settings: open the settings window.
     Settings,
     /// Started via --record: pick an area to record right away.
@@ -290,6 +300,7 @@ pub fn run(start: Start) -> i32 {
             hotkey_errors: Default::default(),
             job_seq: 0,
             pending_clip: None,
+            ocr_language: None,
             tray: Tray::new(main),
             dup: Duplicator::default(),
             recorder: None,
@@ -336,6 +347,7 @@ pub fn run(start: Start) -> i32 {
         let cmd = match start {
             Start::Snip => Some(CMD_SNIP),
             Start::Screen => Some(CMD_SCREEN),
+            Start::Text => Some(CMD_TEXT),
             Start::Settings => Some(CMD_SETTINGS),
             Start::Record => Some(CMD_RECORD),
             Start::RecordStart => Some(CMD_RECORD_START),
@@ -525,6 +537,7 @@ impl App {
             mode_next: self.hotkeys[slot_index(Slot::ModeNext)],
             snip_record: self.hotkeys[slot_index(Slot::SnipRecord)],
             edit: self.hotkeys[slot_index(Slot::Edit)].filter(|_| self.cfg.image_editor),
+            copy_text: self.hotkeys[slot_index(Slot::CopyText)],
             tools: TOOLS.map(|t| self.hotkeys[slot_index(Slot::Tool(t))]),
         }
     }
@@ -608,13 +621,27 @@ impl App {
     }
 
     fn start_snip(&mut self) {
+        self.open_snip(false);
+    }
+
+    fn start_text(&mut self) {
+        self.open_snip(true);
+    }
+
+    /// The Snip key (`text` false) or the Copy text key: opens the overlay in that mode. The
+    /// same key again closes it; the other one switches mode (with an area selected, Copy
+    /// text copies its text).
+    fn open_snip(&mut self, text: bool) {
         if self.recording.is_some() {
             return; // the snip overlay would end up in the recording
         }
         if let Some(o) = &mut self.overlay {
             if o.visible {
                 if o.is_record() {
-                    self.switch_overlay(false); // the record picker is open: snip instead
+                    self.switch_overlay(false, text); // the record picker is open: snip instead
+                } else if o.is_text() != text {
+                    let a = o.set_text_mode(&self.gfx, text);
+                    self.apply(a);
                 } else {
                     o.hide(&self.gfx); // hotkey again = cancel
                     self.disarm();
@@ -635,7 +662,8 @@ impl App {
             }
         };
         let Some(overlay) = &mut self.overlay else { return };
-        if let Err(e) = overlay.begin(&self.gfx, cap, &self.cfg) {
+        let shown = if text { overlay.begin_text(&self.gfx, cap, &self.cfg) } else { overlay.begin(&self.gfx, cap, &self.cfg) };
+        if let Err(e) = shown {
             overlay.hide(&self.gfx);
             if self.gfx.is_lost() && self.recover_gfx() {
                 report_error("The graphics device was reset. Please try again.");
@@ -675,7 +703,7 @@ impl App {
                     o.hide(&self.gfx); // picker open: the key closes it
                     self.disarm();
                 } else {
-                    self.switch_overlay(true); // a snip is open: record instead
+                    self.switch_overlay(true, false); // a snip is open: record instead
                 }
                 return;
             }
@@ -701,9 +729,9 @@ impl App {
         self.sync_arm();
     }
 
-    /// Switches the open overlay to recording (`record`) or to snipping, keeping the selected
-    /// area: from its toggle, its key, or the other kind's global shortcut.
-    fn switch_overlay(&mut self, record: bool) {
+    /// Switches the open overlay to recording (`record`) or to snipping (`text`: Text mode),
+    /// keeping the selected area: from its toggle, its key, or the other kind's global shortcut.
+    fn switch_overlay(&mut self, record: bool, text: bool) {
         if self.recording.is_some() {
             return;
         }
@@ -728,15 +756,19 @@ impl App {
             }
         };
         let Some(o) = &mut self.overlay else { return };
-        if let Err(e) = o.switch_kind(&self.gfx, cap, record) {
-            o.hide(&self.gfx);
-            self.disarm();
-            report_error(&format!("Couldn't switch the overlay: {e}"));
-            return;
-        }
+        let action = match o.switch_kind(&self.gfx, cap, record, text) {
+            Ok(a) => a,
+            Err(e) => {
+                o.hide(&self.gfx);
+                self.disarm();
+                report_error(&format!("Couldn't switch the overlay: {e}"));
+                return;
+            }
+        };
         if record {
             self.sync_arm();
         }
+        self.apply(action);
     }
 
     /// A recording asked for from outside (an `ms-screenclip:` link): shows the area picker when
@@ -1140,7 +1172,9 @@ impl App {
             }
             Action::Record { region, monitor, work, scale, fps } => self.begin_recording(region, monitor, work, scale, fps),
             Action::Edit { bgra, w, h, annots, work } => self.begin_image_edit(bgra, w, h, annots, work),
-            Action::Switch { record } => self.switch_overlay(record),
+            Action::Switch { record, text } => self.switch_overlay(record, text),
+            Action::Recognize { id, bgra, w, h, scale } => ocr::spawn(ocr::Job { id, bgra, w, h, scale }, self.main),
+            Action::CopyText { text, rows, anchor, scale } => self.copy_text(text, rows, anchor, scale),
             Action::Export { bgra, w, h, copy, anchor, scale } => {
                 self.job_seq += 1;
                 let id = self.job_seq;
@@ -1196,10 +1230,15 @@ impl App {
                     self.toast_finish(out.id, Kind::Success, "Copied to clipboard", &detail, Some(path), hold);
                 } else {
                     self.toast_finish(out.id, Kind::Waiting, "Saved · waiting for the clipboard…", &detail, Some(path.clone()), hold);
-                    self.pending_clip = Some(PendingClip { payload, tries: 0, job: out.id, path, detail });
-                    unsafe {
-                        SetTimer(Some(self.main), TIMER_CLIPBOARD, CLIPBOARD_RETRY_MS, None);
-                    }
+                    self.wait_for_clipboard(PendingClip {
+                        payload,
+                        tries: 0,
+                        job: out.id,
+                        path: Some(path),
+                        detail,
+                        done: "Copied to clipboard".into(),
+                        busy: "Saved, but the clipboard is busy".into(),
+                    });
                 }
             }
             Err(msg) => {
@@ -1225,17 +1264,52 @@ impl App {
             }
             let p = self.pending_clip.take().unwrap();
             if ok {
-                self.toast_finish(p.job, Kind::Success, "Copied to clipboard", &p.detail, Some(p.path), hold);
+                self.toast_finish(p.job, Kind::Success, &p.done, &p.detail, p.path, hold);
             } else {
-                self.toast_finish(
-                    p.job,
-                    Kind::Error,
-                    "Saved, but the clipboard is busy",
-                    "Another app is holding the clipboard",
-                    Some(p.path),
-                    7.0,
-                );
+                self.toast_finish(p.job, Kind::Error, &p.busy, "Another app is holding the clipboard", p.path, 7.0);
             }
+        }
+    }
+
+    fn wait_for_clipboard(&mut self, p: PendingClip) {
+        self.pending_clip = Some(p);
+        unsafe {
+            SetTimer(Some(self.main), TIMER_CLIPBOARD, CLIPBOARD_RETRY_MS, None);
+        }
+    }
+
+    // ------------------------------------------------------------------ text recognition
+
+    /// Text mode's Copy: the chosen text to the clipboard (retried while another app holds it).
+    fn copy_text(&mut self, text: String, rows: usize, anchor: Rect, scale: f32) {
+        let hold = self.cfg.toast_seconds;
+        self.job_seq += 1;
+        let id = self.job_seq;
+        let title = if rows == 1 { "Copied 1 line of text".to_string() } else { format!("Copied {rows} lines of text") };
+        // The first line as a preview (the toast is at most 560 px wide).
+        let first = text.lines().next().unwrap_or_default().replace('\t', "  ");
+        let detail = if first.chars().count() > 60 { format!("{}…", first.chars().take(59).collect::<String>()) } else { first };
+        if let Some(t) = &mut self.toast {
+            t.show_working(&self.gfx, id, "Copying text…", "", anchor, scale);
+        }
+        let Some(mut payload) = clipboard::text_payload(&text) else {
+            self.toast_finish(id, Kind::Error, "Couldn't copy the text", "Out of memory", None, 6.0);
+            return;
+        };
+        if payload.publish(self.main) {
+            self.pending_clip = None;
+            self.toast_finish(id, Kind::Success, &title, &detail, None, hold);
+        } else {
+            self.toast_finish(id, Kind::Waiting, "Waiting for the clipboard…", &detail, None, hold);
+            self.wait_for_clipboard(PendingClip {
+                payload,
+                tries: 0,
+                job: id,
+                path: None,
+                detail,
+                done: title,
+                busy: "Couldn't copy the text: the clipboard is busy".into(),
+            });
         }
     }
 
@@ -1250,13 +1324,15 @@ impl App {
 
     fn model(&self) -> Model {
         let screenclip = tray::screenclip_supported().then(tray::screenclip_default);
-        Model::from_config(&self.cfg, tray::autostart_enabled(), screenclip, self.update_state.clone())
+        Model::from_config(&self.cfg, tray::autostart_enabled(), screenclip, self.update_state.clone(), self.ocr_language.clone())
     }
 
     fn open_settings(&mut self) {
         if self.gfx.is_lost() && !self.recover_gfx() {
             return;
         }
+        // Languages can be added while Clack runs: look again each time.
+        ocr::probe_language(self.main);
         let model = self.model();
         if self.settings.is_none() {
             let created = settings::create_window(SETTINGS_CLASS, self.hinst)
@@ -1467,6 +1543,7 @@ impl App {
         match cmd {
             tray::ID_SNIP => self.start_snip(),
             tray::ID_SCREEN => self.capture_screen(),
+            tray::ID_TEXT => self.start_text(),
             tray::ID_RECORD if self.recording.is_some() => self.finish_recording(),
             tray::ID_RECORD => self.start_record(),
             tray::ID_EDIT_CLIPBOARD => self.open_clipboard_image(),
@@ -1511,6 +1588,7 @@ impl App {
             WM_HOTKEY => match wp.0 as i32 {
                 id if id == slot_id(Slot::Snip) => self.start_snip(),
                 id if id == slot_id(Slot::Screen) => self.capture_screen(),
+                id if id == slot_id(Slot::Text) => self.start_text(),
                 id if id == slot_id(Slot::Record) => self.start_record(),
                 id if id == slot_id(Slot::RecordStart) => self.record_start_stop(),
                 _ => {}
@@ -1518,6 +1596,7 @@ impl App {
             WM_COMMAND_FROM_CLI => match wp.0 {
                 CMD_SNIP => self.start_snip(),
                 CMD_SCREEN => self.capture_screen(),
+                CMD_TEXT => self.start_text(),
                 CMD_RECORD => self.start_record(),
                 CMD_RECORD_START => self.record_start_stop(),
                 CMD_RECORD_PICKER => self.open_record_picker(),
@@ -1562,6 +1641,18 @@ impl App {
                 let out = unsafe { Box::from_raw(lp.0 as *mut Outcome) };
                 self.on_export_done(*out);
             }
+            ocr::WM_OCR_DONE => {
+                // The open overlay's Text mode asked for it (an old one is dropped there).
+                let out = unsafe { Box::from_raw(lp.0 as *mut ocr::Outcome) };
+                if let Some(o) = &mut self.overlay {
+                    o.text_ready(&self.gfx, *out);
+                }
+            }
+            ocr::WM_OCR_LANGUAGE => {
+                let lang = unsafe { Box::from_raw(lp.0 as *mut Option<String>) };
+                self.ocr_language = Some(*lang);
+                self.sync_settings();
+            }
             WM_SHOW_ERRORS => {
                 let errs: Vec<String> = ERRORS.with(|e| std::mem::take(&mut *e.borrow_mut()));
                 if let Some(last) = errs.last() {
@@ -1599,6 +1690,7 @@ fn tray_menu(hwnd: HWND, wp: WPARAM) {
     let info = with_app(|app| tray::MenuInfo {
         hotkey: app.cfg.hotkey.clone(),
         screen_hotkey: app.cfg.screen_hotkey.clone(),
+        text_hotkey: app.cfg.text_hotkey.clone(),
         record_hotkey: app.cfg.record_hotkey.clone(),
         record_start_hotkey: app.cfg.record_start_hotkey.clone(),
         recording: app.recording.is_some(),

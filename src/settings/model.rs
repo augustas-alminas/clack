@@ -13,11 +13,13 @@ macro_rules! slot_field {
         match $slot {
             Slot::Snip => $($r)+ $cfg.hotkey,
             Slot::Screen => $($r)+ $cfg.screen_hotkey,
+            Slot::Text => $($r)+ $cfg.text_hotkey,
             Slot::Record => $($r)+ $cfg.record_hotkey,
             Slot::RecordStart => $($r)+ $cfg.record_start_hotkey,
             Slot::ModeNext => $($r)+ $cfg.mode_key,
             Slot::SnipRecord => $($r)+ $cfg.snip_record_key,
             Slot::Edit => $($r)+ $cfg.edit_key,
+            Slot::CopyText => $($r)+ $cfg.copy_text_key,
             Slot::Tool(t) => match t {
                 Tool::Crop => $($r)+ $cfg.move_key,
                 Tool::Select => $($r)+ $cfg.select_key,
@@ -41,6 +43,8 @@ pub enum Slot {
     Snip,
     /// Save and copy the monitor under the cursor, no overlay.
     Screen,
+    /// Open the overlay in Text mode: copy the text in an area.
+    Text,
     /// Show / hide the recording area picker; while recording: stop and discard.
     Record,
     /// Start recording the picked area; while recording: stop and keep it.
@@ -51,21 +55,25 @@ pub enum Slot {
     SnipRecord,
     /// Overlay key: open selection in the image editor.
     Edit,
+    /// Overlay key: switch to Text mode; with an area selected, copy its text.
+    CopyText,
     /// Overlay key: pick a tool.
     Tool(Tool),
 }
 
 /// Shortcuts registered system-wide (the others are keys inside the overlay).
-pub const SLOTS: [Slot; 4] = [Slot::Snip, Slot::Screen, Slot::Record, Slot::RecordStart];
+pub const SLOTS: [Slot; 5] = [Slot::Snip, Slot::Screen, Slot::Text, Slot::Record, Slot::RecordStart];
 /// Every shortcut, global ones first (`Slot::index` is the position here).
-pub const ALL_SLOTS: [Slot; 18] = [
+pub const ALL_SLOTS: [Slot; 20] = [
     Slot::Snip,
     Slot::Screen,
+    Slot::Text,
     Slot::Record,
     Slot::RecordStart,
     Slot::ModeNext,
     Slot::SnipRecord,
     Slot::Edit,
+    Slot::CopyText,
     Slot::Tool(TOOLS[0]),
     Slot::Tool(TOOLS[1]),
     Slot::Tool(TOOLS[2]),
@@ -84,11 +92,13 @@ impl Slot {
         match self {
             Slot::Snip => "Snip",
             Slot::Screen => "Capture screen",
+            Slot::Text => "Copy text",
             Slot::Record => "Record",
             Slot::RecordStart => "Start / stop recording",
             Slot::ModeNext => "Switch capture mode",
             Slot::SnipRecord => "Switch snip / record",
             Slot::Edit => "Open in image editor",
+            Slot::CopyText => "Switch to text / copy text",
             Slot::Tool(t) => t.label(),
         }
     }
@@ -98,12 +108,14 @@ impl Slot {
         match self {
             Slot::Snip => 0,
             Slot::Screen => 1,
-            Slot::Record => 2,
-            Slot::RecordStart => 3,
-            Slot::ModeNext => 4,
-            Slot::SnipRecord => 5,
-            Slot::Edit => 6,
-            Slot::Tool(t) => 7 + TOOLS.iter().position(|x| *x == t).unwrap_or(0),
+            Slot::Text => 2,
+            Slot::Record => 3,
+            Slot::RecordStart => 4,
+            Slot::ModeNext => 5,
+            Slot::SnipRecord => 6,
+            Slot::Edit => 7,
+            Slot::CopyText => 8,
+            Slot::Tool(t) => 9 + TOOLS.iter().position(|x| *x == t).unwrap_or(0),
         }
     }
 
@@ -117,11 +129,13 @@ impl Slot {
         match self {
             Slot::Snip => "hotkey",
             Slot::Screen => "screen_hotkey",
+            Slot::Text => "text_hotkey",
             Slot::Record => "record_hotkey",
             Slot::RecordStart => "record_start_hotkey",
             Slot::ModeNext => "mode_key",
             Slot::SnipRecord => "snip_record_key",
             Slot::Edit => "edit_key",
+            Slot::CopyText => "copy_text_key",
             Slot::Tool(t) => match t {
                 Tool::Crop => "move_key",
                 Tool::Select => "select_key",
@@ -221,6 +235,9 @@ pub struct Model {
     pub copy_image: bool,
     pub magnifier: bool,
     pub image_editor: bool,
+    /// The language Windows' text recognition reads (`Some(None)`: none installed), once
+    /// known (it is probed off the UI thread when the window opens).
+    pub ocr_language: Option<Option<String>>,
     pub autostart: bool,
     /// Whether Windows starts Clack for Win+Shift+S; `None` when this Windows has no default
     /// app for the shortcut.
@@ -235,7 +252,7 @@ pub const DIM_RANGE: (f32, f32) = (0.0, 0.9);
 pub const TOAST_RANGE: (f32, f32) = (0.5, 10.0);
 
 impl Model {
-    pub fn from_config(cfg: &Config, autostart: bool, screenclip: Option<bool>, update: UpdateState) -> Model {
+    pub fn from_config(cfg: &Config, autostart: bool, screenclip: Option<bool>, update: UpdateState, ocr_language: Option<Option<String>>) -> Model {
         Model {
             keys: ALL_SLOTS.map(|s| s.hotkey_in(cfg)),
             folder: cfg.save_dir().display().to_string(),
@@ -244,6 +261,7 @@ impl Model {
             copy_image: cfg.copy_image_data,
             magnifier: cfg.magnifier,
             image_editor: cfg.image_editor,
+            ocr_language,
             autostart,
             screenclip,
             check_updates: cfg.check_updates,
@@ -327,15 +345,15 @@ mod tests {
         assert_eq!(Slot::Tool(Tool::Pen).default_hotkey(), hotkey::parse("P").ok());
         assert!(TOOLS.iter().all(|t| Slot::Tool(*t).default_hotkey().is_some()));
         let mut cfg = Config::default();
-        let m = Model::from_config(&cfg, false, None, UpdateState::Idle);
+        let m = Model::from_config(&cfg, false, None, UpdateState::Idle, None);
         assert!(!m.any_overlay_custom());
         cfg.mode_key = String::new();
         cfg.hotkey = "F16".into();
-        let m = Model::from_config(&cfg, false, None, UpdateState::Idle);
+        let m = Model::from_config(&cfg, false, None, UpdateState::Idle, None);
         assert!(m.is_custom(Slot::ModeNext) && m.is_custom(Slot::Snip) && !m.is_custom(Slot::Tool(Tool::Pen)));
         assert!(m.any_overlay_custom());
         cfg.mode_key = "Tab".into();
-        let m = Model::from_config(&cfg, false, None, UpdateState::Idle);
+        let m = Model::from_config(&cfg, false, None, UpdateState::Idle, None);
         assert!(!m.any_overlay_custom(), "a changed global shortcut is not an overlay key");
     }
 
