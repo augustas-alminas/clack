@@ -81,7 +81,7 @@ impl Recognized {
         s
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "devtools"))]
     pub fn all(&self) -> String {
         self.text(0, self.words.len().saturating_sub(1))
     }
@@ -310,7 +310,7 @@ pub fn to_words(lines: &[Line]) -> Vec<Word> {
 }
 
 /// The whole text and its row count (the corpus harness scores this).
-#[cfg(test)]
+#[cfg(any(test, feature = "devtools"))]
 pub fn to_text(lines: &[Line]) -> (String, usize) {
     let r = Recognized { words: to_words(lines) };
     (r.all(), r.rows(0, r.words.len().saturating_sub(1)))

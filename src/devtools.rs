@@ -3436,3 +3436,729 @@ mod imglive {
         Ok(cx.bad)
     }
 }
+
+/// `--dev-ocr <dir>`: text recognition accuracy and speed. Renders a corpus of screen text
+/// with known content (UI sizes at 100% and 200%, dark and light, code, chat, a table, two
+/// columns, low contrast, accent buttons, addresses and numbers) and scores each upscale factor
+/// by character error rate, compares the engine's line order with `ocr::reading_order`, and
+/// times real monitor captures (only times and line counts are written for those).
+pub fn ocr_bench(out: &Path) -> i32 {
+    let mut rep = String::new();
+    let _ = std::fs::create_dir_all(out);
+    let r = crate::ocr::with_winrt(|| ocr_bench_run(out, &mut rep));
+    if let Err(e) = &r {
+        let _ = writeln!(rep, "FAILED: {e}");
+    }
+    let _ = std::fs::write(out.join("ocr.txt"), &rep);
+    if r.is_ok() {
+        0
+    } else {
+        1
+    }
+}
+
+struct OcrItem {
+    x: f32,
+    y: f32,
+    family: &'static str,
+    size: f32,
+    bold: bool,
+    color: u32,
+    text: &'static str,
+}
+
+struct OcrSample {
+    name: &'static str,
+    w: u32,
+    h: u32,
+    bg: u32,
+    /// Filled boxes behind the text (chat bubbles, buttons): (rect, colour).
+    boxes: Vec<(Rect, u32)>,
+    items: Vec<OcrItem>,
+    /// Scored in the totals (the Lithuanian sample is shown apart).
+    scored: bool,
+    /// What the clipboard should get; default: the items, one per line.
+    expect: Option<&'static str>,
+    /// DPI scale the sample stands for.
+    scale: f32,
+}
+
+fn it(x: f32, y: f32, family: &'static str, size: f32, color: u32, text: &'static str) -> OcrItem {
+    OcrItem { x, y, family, size, bold: false, color, text }
+}
+
+fn ocr_corpus() -> Vec<OcrSample> {
+    let prose = [
+        "Clack is a fast, native Windows screen snipper and annotator.",
+        "Select an area, draw an arrow, and press Enter to copy it.",
+        "Recordings export to GIF or MP4 in the background (about 2 s).",
+        "Version 0.1.5 adds text extraction: 14 lines in 52 ms.",
+        "The quick brown fox jumps over the lazy dog; 1234567890.",
+    ];
+    let mut v = Vec::new();
+    for (name, k, fam) in [("prose 12px Segoe", 1.0, "Segoe UI"), ("prose 12px Segoe @200%", 2.0, "Segoe UI"), ("prose 11px Calibri", 0.917, "Calibri")] {
+        let size = 12.0 * k;
+        v.push(OcrSample {
+            name,
+            w: (560.0 * k) as u32,
+            h: (24.0 + 20.0 * k * prose.len() as f32) as u32,
+            bg: 0xFFFFFF,
+            boxes: vec![],
+            items: prose.iter().enumerate().map(|(i, t)| it(12.0, 12.0 + i as f32 * 20.0 * k, fam, size, 0x1B1B1B, t)).collect(),
+            scored: true,
+            expect: None,
+            scale: 1.0,
+        });
+    }
+    v.push(OcrSample {
+        name: "dark UI 11px",
+        w: 460,
+        h: 130,
+        bg: 0x202020,
+        boxes: vec![],
+        items: vec![
+            it(16.0, 12.0, "Segoe UI", 14.0, 0xFFFFFF, "Snipping overlay"),
+            it(16.0, 40.0, "Segoe UI", 11.0, 0xCFCFCF, "Magnifier"),
+            it(16.0, 56.0, "Segoe UI", 11.0, 0x9D9D9D, "Pixel loupe next to the cursor while selecting"),
+            it(16.0, 82.0, "Segoe UI", 11.0, 0xCFCFCF, "Dim outside the selection"),
+            it(16.0, 98.0, "Segoe UI", 11.0, 0x9D9D9D, "How dark the screen gets around your selection"),
+        ],
+        scored: true,
+        expect: None,
+        scale: 1.0,
+    });
+    v.push(OcrSample {
+        name: "code 13px Consolas dark",
+        w: 520,
+        h: 130,
+        bg: 0x1E1E1E,
+        boxes: vec![],
+        items: vec![
+            it(12.0, 10.0, "Consolas", 13.0, 0x569CD6, "fn main() {"),
+            it(12.0, 28.0, "Consolas", 13.0, 0x9CDCFE, "    let total = items.iter().sum::<u32>();"),
+            it(12.0, 46.0, "Consolas", 13.0, 0xCE9178, "    println!(\"total = {total}\");"),
+            it(12.0, 64.0, "Consolas", 13.0, 0x6A9955, "    // TODO: handle overflow"),
+            it(12.0, 82.0, "Consolas", 13.0, 0x569CD6, "}"),
+        ],
+        scored: true,
+        expect: None,
+        scale: 1.0,
+    });
+    v.push(OcrSample {
+        name: "chat 14px bubbles",
+        w: 520,
+        h: 170,
+        bg: 0xF5F5F5,
+        boxes: vec![(Rect::xywh(10.0, 26.0, 380.0, 30.0), 0xFFFFFF), (Rect::xywh(120.0, 96.0, 390.0, 30.0), 0xE8EBFA)],
+        items: vec![
+            it(12.0, 6.0, "Segoe UI", 12.0, 0x616161, "Lukas  10:42"),
+            it(20.0, 31.0, "Segoe UI", 14.0, 0x242424, "Can you send me the screenshot?"),
+            it(130.0, 76.0, "Segoe UI", 12.0, 0x616161, "Augustas  10:43"),
+            it(130.0, 101.0, "Segoe UI", 14.0, 0x242424, "Sure, copied the text from it too."),
+        ],
+        scored: true,
+        expect: None,
+        scale: 1.0,
+    });
+    v.push(OcrSample {
+        name: "table 12px",
+        w: 420,
+        h: 120,
+        bg: 0xFFFFFF,
+        boxes: vec![],
+        items: vec![
+            it(12.0, 10.0, "Segoe UI", 12.0, 0x000000, "Item"),
+            it(200.0, 10.0, "Segoe UI", 12.0, 0x000000, "Qty"),
+            it(300.0, 10.0, "Segoe UI", 12.0, 0x000000, "Price"),
+            it(12.0, 34.0, "Segoe UI", 12.0, 0x333333, "Monitor arm"),
+            it(200.0, 34.0, "Segoe UI", 12.0, 0x333333, "2"),
+            it(300.0, 34.0, "Segoe UI", 12.0, 0x333333, "89.90"),
+            it(12.0, 58.0, "Segoe UI", 12.0, 0x333333, "USB-C dock"),
+            it(200.0, 58.0, "Segoe UI", 12.0, 0x333333, "1"),
+            it(300.0, 58.0, "Segoe UI", 12.0, 0x333333, "149.00"),
+            it(12.0, 82.0, "Segoe UI", 12.0, 0x333333, "Keyboard"),
+            it(200.0, 82.0, "Segoe UI", 12.0, 0x333333, "3"),
+            it(300.0, 82.0, "Segoe UI", 12.0, 0x333333, "64.50"),
+        ],
+        scored: true,
+        expect: None,
+        scale: 1.0,
+    });
+    v.push(OcrSample {
+        name: "two columns 12px",
+        w: 640,
+        h: 110,
+        bg: 0xFFFFFF,
+        boxes: vec![],
+        items: vec![
+            it(12.0, 10.0, "Segoe UI", 12.0, 0x1B1B1B, "The left column starts here and"),
+            it(12.0, 28.0, "Segoe UI", 12.0, 0x1B1B1B, "goes on for a few more lines of"),
+            it(12.0, 46.0, "Segoe UI", 12.0, 0x1B1B1B, "text before it ends at the bottom."),
+            it(340.0, 10.0, "Segoe UI", 12.0, 0x1B1B1B, "The right column is a different"),
+            it(340.0, 28.0, "Segoe UI", 12.0, 0x1B1B1B, "story that should be read after"),
+            it(340.0, 46.0, "Segoe UI", 12.0, 0x1B1B1B, "the whole left column is done."),
+        ],
+        scored: true,
+        expect: None,
+        scale: 1.0,
+    });
+    v.push(OcrSample {
+        name: "low contrast 11px",
+        w: 460,
+        h: 70,
+        bg: 0xF3F3F3,
+        boxes: vec![],
+        items: vec![
+            it(12.0, 10.0, "Segoe UI", 11.0, 0x8A8A8A, "Last saved 3 minutes ago by Augustas"),
+            it(12.0, 30.0, "Segoe UI", 11.0, 0x8A8A8A, "Read only; ask the owner for access"),
+        ],
+        scored: true,
+        expect: None,
+        scale: 1.0,
+    });
+    v.push(OcrSample {
+        name: "accent buttons 12px",
+        w: 420,
+        h: 60,
+        bg: 0x2B2B2B,
+        boxes: vec![(Rect::xywh(10.0, 14.0, 90.0, 30.0), 0xC6A8E8), (Rect::xywh(110.0, 14.0, 90.0, 30.0), 0x3A3A3A), (Rect::xywh(210.0, 14.0, 120.0, 30.0), 0x0067C0)],
+        items: vec![
+            it(30.0, 20.0, "Segoe UI", 12.0, 0x1B1B1B, "Replace"),
+            it(132.0, 20.0, "Segoe UI", 12.0, 0xFFFFFF, "Extend"),
+            it(226.0, 20.0, "Segoe UI", 12.0, 0xFFFFFF, "Save & copy"),
+        ],
+        scored: true,
+        expect: None,
+        scale: 1.0,
+    });
+    v.push(OcrSample {
+        name: "addresses and numbers 13px",
+        w: 560,
+        h: 120,
+        bg: 0xFFFFFF,
+        boxes: vec![],
+        items: vec![
+            it(12.0, 10.0, "Segoe UI", 13.0, 0x1B1B1B, "Email: augustas@example.com"),
+            it(12.0, 30.0, "Segoe UI", 13.0, 0x0F6CBD, "https://github.com/augustas-alminas/clack/issues/11"),
+            it(12.0, 50.0, "Segoe UI", 13.0, 0x1B1B1B, "Phone: +370 612 34567"),
+            it(12.0, 70.0, "Segoe UI", 13.0, 0x1B1B1B, "Total: 1,249.99 EUR (VAT 21%)"),
+            it(12.0, 90.0, "Segoe UI", 13.0, 0x1B1B1B, "2026-12-16 14:32"),
+        ],
+        scored: true,
+        expect: None,
+        scale: 1.0,
+    });
+    v.push(OcrSample {
+        name: "Lithuanian 13px (no OCR pack)",
+        w: 520,
+        h: 50,
+        bg: 0xFFFFFF,
+        boxes: vec![],
+        items: vec![
+            it(12.0, 6.0, "Segoe UI", 13.0, 0x1B1B1B, "Ačiū, kad naudojate Clack."),
+            it(12.0, 26.0, "Segoe UI", 13.0, 0x1B1B1B, "Žąsys šėlsta už ūkininko tvoros."),
+        ],
+        scored: false,
+        expect: None,
+        scale: 1.0,
+    });
+    for s in &mut v {
+        if s.name.contains("@200%") {
+            s.scale = 2.0;
+        }
+        if s.name.starts_with("chat") {
+            s.items[0].bold = true;
+            s.items[2].bold = true;
+        }
+        if s.name.starts_with("table") {
+            s.expect = Some("Item\tQty\tPrice\nMonitor arm\t2\t89.90\nUSB-C dock\t1\t149.00\nKeyboard\t3\t64.50");
+        }
+        if s.name.starts_with("two columns") {
+            // Rows across both columns (one column is one selection away).
+            s.expect = Some(
+                "The left column starts here and\tThe right column is a different\n\
+                 goes on for a few more lines of\tstory that should be read after\n\
+                 text before it ends at the bottom.\tthe whole left column is done.",
+            );
+        }
+        if s.name.starts_with("accent") {
+            s.expect = Some("Replace\tExtend\tSave & copy");
+        }
+    }
+    v
+}
+
+fn render_ocr_sample(g: &Gfx, s: &OcrSample) -> Result<Vec<u8>, String> {
+    use windows::Win32::Graphics::DirectWrite::*;
+    let fmt = |family: &str, size: f32, bold: bool| -> Result<IDWriteTextFormat, String> {
+        let fam = crate::util::wide(family);
+        unsafe {
+            g.dwrite
+                .CreateTextFormat(
+                    windows::core::PCWSTR(fam.as_ptr()),
+                    None,
+                    if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("en-us"),
+                )
+                .map_err(|e| e.to_string())
+        }
+    };
+    let mut layouts = Vec::new();
+    for item in &s.items {
+        let f = fmt(item.family, item.size, item.bold)?;
+        let text: Vec<u16> = item.text.encode_utf16().collect();
+        let l = unsafe { g.dwrite.CreateTextLayout(&text, &f, 10_000.0, 1_000.0) }.map_err(|e| e.to_string())?;
+        layouts.push((l, Pt::new(item.x, item.y), crate::util::Color::hex(item.color)));
+    }
+    let px = g
+        .render_offscreen(s.w, s.h, || {
+            g.fill_rect(Rect::xywh(0.0, 0.0, s.w as f32, s.h as f32), crate::util::Color::hex(s.bg));
+            for (r, c) in &s.boxes {
+                g.fill_rrect(*r, 4.0, crate::util::Color::hex(*c));
+            }
+            for (l, p, c) in &layouts {
+                g.draw_layout(l, *p, *c);
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(px)
+}
+
+fn levenshtein(a: &[char], b: &[char]) -> usize {
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + usize::from(ca != cb));
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// Character error rate of `got` against `want`, lines compared as a whole text (whitespace
+/// runs folded to one space, line breaks kept).
+fn cer(want: &str, got: &str) -> f64 {
+    let norm = |s: &str| -> Vec<char> {
+        s.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n").chars().collect()
+    };
+    let (a, b) = (norm(want), norm(got));
+    levenshtein(&a, &b) as f64 / a.len().max(1) as f64
+}
+
+fn ocr_bench_run(out: &Path, rep: &mut String) -> Result<(), String> {
+    use crate::ocr::{recognize, recognize_scaled, to_text};
+    let g = Gfx::new().map_err(|e| e.to_string())?;
+    let mem0 = private_mb();
+    let t = Instant::now();
+    let lang = crate::ocr::language();
+    let _ = writeln!(rep, "OCR language: {lang:?} (engine probe {:.1} ms)", ms(t));
+    let t = Instant::now();
+    let _ = crate::ocr::language();
+    let _ = writeln!(rep, "engine creation again: {:.1} ms\n", ms(t));
+    let ups = [1.0f32, 1.5, 2.0];
+    let mut totals = vec![(0.0f64, 0usize); ups.len() + 1];
+    for s in ocr_corpus() {
+        let px = render_ocr_sample(&g, &s)?;
+        let file = s.name.replace([' ', '(', ')', '@', '%'], "_");
+        save_png(&out.join(format!("{file}.png")), &px, s.w, s.h)?;
+        let want = s.expect.map(str::to_string).unwrap_or_else(|| s.items.iter().map(|i| i.text).collect::<Vec<_>>().join("\n"));
+        let _ = writeln!(rep, "{} ({}x{}, {}x)", s.name, s.w, s.h, s.scale);
+        let mut show = |label: String, got: String, took: f64, slot: usize, totals: &mut Vec<(f64, usize)>| {
+            let got = got.replace("\r\n", "\n");
+            let e = cer(&want, &got);
+            if s.scored {
+                totals[slot].0 += e;
+                totals[slot].1 += 1;
+            }
+            let _ = writeln!(rep, "  {label}: CER {:.1}%, {took:.0} ms", e * 100.0);
+            if e > 0.0 {
+                for l in got.lines() {
+                    let _ = writeln!(rep, "      | {}", l.replace('\t', " \u{2192} "));
+                }
+            }
+        };
+        for (ui, &up) in ups.iter().enumerate() {
+            let t = Instant::now();
+            let (lines, _) = recognize_scaled(&px, s.w, s.h, up)?;
+            let took = ms(t);
+            show(format!("x{up}"), to_text(&lines).0, took, ui, &mut totals);
+        }
+        let t = Instant::now();
+        let r = recognize(&px, s.w, s.h, s.scale)?;
+        let took = ms(t);
+        show(format!("Clack (x{:.2})", crate::ocr::upscale_for(s.w, s.h, s.scale)), r.all(), took, ups.len(), &mut totals);
+    }
+    let _ = writeln!(rep, "\nmean CER over the scored samples:");
+    for (ui, &up) in ups.iter().enumerate() {
+        let _ = writeln!(rep, "  x{up}: {:.2}%", totals[ui].0 / totals[ui].1.max(1) as f64 * 100.0);
+    }
+    let k = ups.len();
+    let _ = writeln!(rep, "  Clack's choice: {:.2}%", totals[k].0 / totals[k].1.max(1) as f64 * 100.0);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let _ = writeln!(rep, "private memory: {mem0:.0} MB before any recognition, {:.0} MB after {} (a second later)", private_mb(), 4 * 12);
+
+    // Real screens: times and line counts only (their text stays on this machine).
+    let _ = writeln!(rep, "\nmonitor captures (text not written):");
+    let mut dup = crate::capture::Duplicator::default();
+    let cap = Capture::grab(&g, &mut dup, false).map_err(|e| e.to_string())?;
+    let (ox, oy) = (cap.origin_x, cap.origin_y);
+    for m in cap.monitors.clone() {
+        let c = windows::Win32::Foundation::POINT { x: (m.rect.cx() as i32) + ox, y: (m.rect.cy() as i32) + oy };
+        let shot = crate::capture::grab_monitor(&g, &mut dup, c).map_err(|e| e.to_string())?;
+        let t = Instant::now();
+        let n = recognize(&shot.bgra, shot.w, shot.h, shot.scale).map(|r| r.rows(0, r.words.len().saturating_sub(1))).unwrap_or(0);
+        let _ = writeln!(
+            rep,
+            "  {}x{} at {}x (x{:.2}): {n} rows in {:.0} ms",
+            shot.w,
+            shot.h,
+            shot.scale,
+            crate::ocr::upscale_for(shot.w, shot.h, shot.scale),
+            ms(t)
+        );
+    }
+    Ok(())
+}
+
+/// `--dev-text-live <dir>`: the real overlay in Text mode on every monitor. A test page with
+/// known text (a heading, a paragraph, an address line, a small table) is shown on each
+/// monitor at its DPI; the overlay opens on a fresh capture and an area is dragged over the page
+/// as a user selects text. The hand-over goes through the OCR worker as in the app. Reports
+/// the time from release to the text being ready, the error rate and which expected lines
+/// did not come back exactly; nothing recognized is written, and a hand-over that is not
+/// exactly the dragged area is not read at all. Screenshots show only the test page and the
+/// mode bar. The clipboard is not touched. **Shows windows over every monitor for a few seconds: ask the owner first.**
+pub fn text_live(out: &Path) -> i32 {
+    let mut rep = String::new();
+    let _ = std::fs::create_dir_all(out);
+    let r = text_live_run(out, &mut rep);
+    if let Err(e) = &r {
+        let _ = writeln!(rep, "FAILED: {e}");
+    }
+    let _ = std::fs::write(out.join("text-live.txt"), &rep);
+    match r {
+        Ok(0) => 0,
+        _ => 1,
+    }
+}
+
+/// (x, y, size, semibold, text) in DIPs; the same text as the clipboard should get.
+const TEXT_PAGE: [(f32, f32, f32, bool, &str); 13] = [
+    (24.0, 20.0, 16.0, true, "Release notes 0.1.5"),
+    (24.0, 54.0, 12.0, false, "Copy the text in any area of the screen with Text mode."),
+    (24.0, 74.0, 12.0, false, "Recognition runs on this PC; nothing is uploaded."),
+    (24.0, 94.0, 12.0, false, "Contact: support@example.com or https://example.com/clack"),
+    (24.0, 128.0, 12.0, true, "Monitor"),
+    (204.0, 128.0, 12.0, true, "Scale"),
+    (304.0, 128.0, 12.0, true, "Time"),
+    (24.0, 150.0, 12.0, false, "Portrait"),
+    (204.0, 150.0, 12.0, false, "100%"),
+    (304.0, 150.0, 12.0, false, "42 ms"),
+    (24.0, 172.0, 12.0, false, "Laptop"),
+    (204.0, 172.0, 12.0, false, "200%"),
+    (304.0, 172.0, 12.0, false, "18 ms"),
+];
+const TEXT_PAGE_EXPECT: &str = "Release notes 0.1.5\nCopy the text in any area of the screen with Text mode.\n\
+Recognition runs on this PC; nothing is uploaded.\nContact: support@example.com or https://example.com/clack\n\
+Monitor\tScale\tTime\nPortrait\t100%\t42 ms\nLaptop\t200%\t18 ms";
+const TEXT_PAGE_DIP: (f32, f32) = (560.0, 204.0);
+
+unsafe extern "system" fn text_page_proc(hwnd: windows::Win32::Foundation::HWND, msg: u32, wp: windows::Win32::Foundation::WPARAM, lp: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+/// A topmost, non-activating window showing `TEXT_PAGE` at `scale`, centred in `work`
+/// (screen coordinates). Returns the window, its surface and its screen rect.
+fn text_page(g: &Gfx, hinst: windows::Win32::Foundation::HINSTANCE, work: Rect, scale: f32) -> Result<(windows::Win32::Foundation::HWND, crate::gfx::Surface, Rect), String> {
+    use windows::Win32::Graphics::DirectWrite::*;
+    let (w, h) = ((TEXT_PAGE_DIP.0 * scale).round(), (TEXT_PAGE_DIP.1 * scale).round());
+    let r = Rect::xywh((work.cx() - w * 0.5).round(), (work.cy() - h * 0.5).round(), w, h);
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+            w!("clack.dev-textpage"),
+            w!("Clack text test page"),
+            WS_POPUP,
+            r.x0 as i32,
+            r.y0 as i32,
+            w as i32,
+            h as i32,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    let mut sf = crate::gfx::Surface::new(g, hwnd, w as u32, h as u32).map_err(|e| e.to_string())?;
+    let mut layouts = Vec::new();
+    for (x, y, size, bold, text) in TEXT_PAGE {
+        let fam = crate::util::wide("Segoe UI");
+        let f = unsafe {
+            g.dwrite.CreateTextFormat(
+                windows::core::PCWSTR(fam.as_ptr()),
+                None,
+                if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size * scale,
+                w!("en-us"),
+            )
+        }
+        .map_err(|e| e.to_string())?;
+        let t: Vec<u16> = text.encode_utf16().collect();
+        let l = unsafe { g.dwrite.CreateTextLayout(&t, &f, 10_000.0, 1_000.0) }.map_err(|e| e.to_string())?;
+        layouts.push((l, Pt::new((x * scale).round(), (y * scale).round())));
+    }
+    sf.begin(g).map_err(|e| e.to_string())?;
+    g.fill_rect(Rect::xywh(0.0, 0.0, w, h), crate::util::Color::hex(0xFFFFFF));
+    g.stroke_rect(Rect::xywh(0.5, 0.5, w - 1.0, h - 1.0), 1.0, crate::util::Color::hex(0xD0D0D0));
+    for (l, p) in &layouts {
+        g.draw_layout(l, *p, crate::util::Color::hex(0x1B1B1B));
+    }
+    sf.end(g).map_err(|e| e.to_string())?;
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    Ok((hwnd, sf, r))
+}
+
+fn text_live_run(out: &Path, rep: &mut String) -> Result<usize, String> {
+    use crate::overlay::Action;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let g = Gfx::new().map_err(|e| e.to_string())?;
+    let hinst: windows::Win32::Foundation::HINSTANCE = unsafe { GetModuleHandleW(None).map_err(|e| e.to_string())?.into() };
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(text_page_proc),
+            hInstance: hinst,
+            lpszClassName: w!("clack.dev-textpage"),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+    }
+    // Receives the OCR worker's WM_OCR_DONE, as the app's main window does.
+    let notify = unsafe {
+        CreateWindowExW(Default::default(), w!("clack.dev-textpage"), w!(""), WS_POPUP, 0, 0, 1, 1, Some(HWND_MESSAGE), None, Some(hinst), None)
+    }
+    .map_err(|e| e.to_string())?;
+    let mut dup = crate::capture::Duplicator::default();
+    let layout = Capture::layout(&g).map_err(|e| e.to_string())?;
+    let (ox, oy) = (layout.origin_x as f32, layout.origin_y as f32);
+    let monitors = layout.monitors.clone();
+    drop(layout);
+    let mut ov = crate::overlay::Overlay::dev_live(&g).map_err(|e| e.to_string())?;
+    ov.set_keys(default_keys());
+    let cfg = crate::config::Config::default();
+    let mut bad = 0usize;
+    let _ = writeln!(rep, "Text mode, live: real overlay windows, real capture, the OCR worker; expected text:\n{TEXT_PAGE_EXPECT}\n");
+    let mem_before = private_mb();
+
+    // Waits for the worker's result like the app's message loop, painting the overlay's
+    // fade-out in between; returns it and the time.
+    let wait_ocr = |t0: Instant, ov: &mut crate::overlay::Overlay| -> Result<(crate::ocr::Outcome, f64), String> {
+        let mut frames = 0;
+        loop {
+            let mut msg = MSG::default();
+            if unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if msg.message == crate::ocr::WM_OCR_DONE {
+                    let o = unsafe { Box::from_raw(msg.lParam.0 as *mut crate::ocr::Outcome) };
+                    return Ok((*o, ms(t0)));
+                }
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            } else if t0.elapsed().as_secs() > 20 {
+                return Err("no OCR result within 20 s".into());
+            } else if frames < 8 {
+                ov.dev_paint(&g);
+                frames += 1;
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    };
+
+    for (mi, m) in monitors.iter().enumerate() {
+        let work = m.work.offset(ox, oy);
+        let (page, _sf, pr) = text_page(&g, hinst, work, m.scale)?;
+        pump_all(150);
+        let t = Instant::now();
+        let cap = Capture::grab(&g, &mut dup, true).map_err(|e| e.to_string())?;
+        let t_cap = ms(t);
+        let t = Instant::now();
+        ov.begin_text(&g, cap, &cfg).map_err(|e| e.to_string())?;
+        let t_open = ms(t);
+        ov.dev_settle();
+        ov.dev_paint(&g);
+        let _ = writeln!(rep, "monitor #{mi} ({}x{} at {}x): capture {t_cap:.0} ms, overlay up in Text mode {t_open:.0} ms", m.rect.w(), m.rect.h(), m.scale);
+        // Overlay coordinates of the page.
+        let p = pr.offset(-ox, -oy);
+        if mi == 0 {
+            if let Some((bar, _)) = ov.dev_mode_bar(&g) {
+                let crop = bar.inflate(8.0 * m.scale).round();
+                let (px, w, h) = ov.dev_frame(&g, crop).map_err(|e| e.to_string())?;
+                save_png(&out.join("mode-bar-text.png"), &px, w, h)?;
+            }
+        }
+        // Drag over the page (inside its border), as a user selects text.
+        let (a, b) = (Pt::new(p.x0 + 6.0 * m.scale, p.y0 + 6.0 * m.scale), Pt::new(p.x1 - 6.0 * m.scale, p.y1 - 6.0 * m.scale));
+        let want_size = ((b.x - a.x).round() as u32, (b.y - a.y).round() as u32);
+        ov.dev_input(&g, WM_MOUSEMOVE, 0, a);
+        ov.dev_input(&g, WM_LBUTTONDOWN, 1, a);
+        for k in 1..=12 {
+            ov.dev_input(&g, WM_MOUSEMOVE, 1, a.lerp(b, k as f32 / 12.0));
+            ov.dev_paint(&g);
+        }
+        // Only the page itself: the shot must not hold anything else from the screen.
+        let (px, w, h) = ov.dev_frame(&g, p.round()).map_err(|e| e.to_string())?;
+        save_png(&out.join(format!("m{mi}-text-drag.png")), &px, w, h)?;
+        let action = ov.dev_input(&g, WM_LBUTTONUP, 0, b);
+        let t0 = Instant::now();
+        let Action::Recognize { id, bgra, w, h, scale } = action else {
+            bad += 1;
+            let _ = writeln!(rep, "  UNEXPECTED: releasing the area did not ask to read it");
+            ov.dev_hide(&g);
+            unsafe {
+                let _ = DestroyWindow(page);
+            }
+            continue;
+        };
+        // Never read anything but the test page (no screen content in this report).
+        if (w, h) != want_size {
+            bad += 1;
+            let _ = writeln!(rep, "  UNEXPECTED: asked to read {w}x{h}, not the dragged {}x{}; not read", want_size.0, want_size.1);
+            ov.dev_hide(&g);
+            unsafe {
+                let _ = DestroyWindow(page);
+            }
+            continue;
+        }
+        let direct = bgra.clone();
+        crate::ocr::spawn(crate::ocr::Job { id, bgra, w, h, scale }, notify);
+        let (o, took) = wait_ocr(t0, &mut ov)?;
+        let all = match &o.result {
+            Ok(r) => r.all(),
+            Err(e) => {
+                bad += 1;
+                let _ = writeln!(rep, "  UNEXPECTED: {e}");
+                ov.dev_hide(&g);
+                unsafe {
+                    let _ = DestroyWindow(page);
+                }
+                continue;
+            }
+        };
+        // The overlay stays open: the words show over the area.
+        ov.text_ready(&g, o);
+        ov.dev_paint(&g);
+        let shown = ms(t0);
+        // The recognition alone, on this thread (engine warm).
+        let t = Instant::now();
+        let _ = crate::ocr::with_winrt(|| crate::ocr::recognize(&direct, w, h, scale));
+        let alone = ms(t);
+        let got = all.replace("\r\n", "\n");
+        let e = cer(TEXT_PAGE_EXPECT, &got);
+        let words = ov.dev_words();
+        let _ = writeln!(
+            rep,
+            "  area {w}x{h} at {scale}x, x{:.2}: release -> words shown {shown:.0} ms (worker {took:.0}, recognition alone {alone:.0}); {} words; Copy all CER {:.1}%",
+            crate::ocr::upscale_for(w, h, scale),
+            words.len(),
+            e * 100.0
+        );
+        let rows: Vec<&str> = got.lines().collect();
+        for line in TEXT_PAGE_EXPECT.lines().filter(|l| !rows.contains(l)) {
+            let _ = writeln!(rep, "    not exact: {}", line.replace('\t', " \u{2192} "));
+        }
+        if e > 0.02 {
+            bad += 1;
+            let _ = writeln!(rep, "    UNEXPECTED: more than 2% wrong");
+        }
+        // Drag over the second line's words, then Copy: exactly that line.
+        let first = words.iter().position(|(_, t)| t == "Copy");
+        let last = first.and_then(|f| words.iter().skip(f).position(|(_, t)| t == "mode.").map(|k| f + k));
+        if let (Some(f), Some(l)) = (first, last) {
+            let (fa, la) = (words[f].0, words[l].0);
+            ov.dev_input(&g, WM_MOUSEMOVE, 0, fa.center());
+            ov.dev_input(&g, WM_LBUTTONDOWN, 1, fa.center());
+            for k in 1..=10 {
+                ov.dev_input(&g, WM_MOUSEMOVE, 1, fa.center().lerp(la.center(), k as f32 / 10.0));
+                ov.dev_paint(&g);
+            }
+            ov.dev_input(&g, WM_LBUTTONUP, 0, la.center());
+            ov.dev_paint(&g);
+            let (px, pw, ph) = ov.dev_frame(&g, p.round()).map_err(|e| e.to_string())?;
+            save_png(&out.join(format!("m{mi}-text-words.png")), &px, pw, ph)?;
+            let cr = ov.dev_button(&g, Btn::TextCopy).ok_or("no Copy button")?;
+            ov.dev_input(&g, WM_MOUSEMOVE, 0, cr.center());
+            ov.dev_input(&g, WM_LBUTTONDOWN, 1, cr.center());
+            match ov.dev_input(&g, WM_LBUTTONUP, 0, cr.center()) {
+                Action::CopyText { text, rows: 1, .. } if text == "Copy the text in any area of the screen with Text mode." => {
+                    let _ = writeln!(rep, "    drag over line 2 + Copy: exactly that line");
+                }
+                Action::CopyText { rows, .. } => {
+                    bad += 1;
+                    let _ = writeln!(rep, "    UNEXPECTED: drag over line 2 copied something else ({rows} rows)");
+                }
+                _ => {
+                    bad += 1;
+                    let _ = writeln!(rep, "    UNEXPECTED: Copy did not copy");
+                }
+            }
+        } else {
+            let _ = writeln!(rep, "    line 2's first and last words were not read exactly; drag not tried");
+        }
+        for _ in 0..12 {
+            ov.dev_paint(&g); // the fade-out after Copy
+        }
+        ov.dev_hide(&g);
+        pump_all(60);
+        unsafe {
+            let _ = DestroyWindow(page);
+        }
+        pump_all(60);
+    }
+    unsafe {
+        let _ = DestroyWindow(notify);
+    }
+    pump_all(1000);
+    let _ = writeln!(rep, "\nprivate memory: {mem_before:.0} MB before the first recognition, {:.0} MB a second after the last", private_mb());
+    Ok(bad)
+}
+
+fn private_mb() -> f64 {
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+    unsafe {
+        let _ = K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, c.cb);
+    }
+    c.PrivateUsage as f64 / 1048576.0
+}
+
+/// Dispatches every message for `ms` milliseconds (paints included).
+fn pump_all(ms_: u64) {
+    let t = Instant::now();
+    while t.elapsed().as_millis() < ms_ as u128 {
+        let mut msg = MSG::default();
+        if unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+}

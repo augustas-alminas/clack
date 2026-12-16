@@ -117,6 +117,10 @@ fn main() {
         #[cfg(feature = "devtools")]
         "dev-imgedit" => std::process::exit(devtools::imgedit_harness(std::path::Path::new(&std::env::args().nth(2).unwrap_or_else(|| ".".into())))),
         #[cfg(feature = "devtools")]
+        "dev-text-live" => std::process::exit(devtools::text_live(std::path::Path::new(&std::env::args().nth(2).unwrap_or_else(|| ".".into())))),
+        #[cfg(feature = "devtools")]
+        "dev-ocr" => std::process::exit(devtools::ocr_bench(std::path::Path::new(&std::env::args().nth(2).unwrap_or_else(|| ".".into())))),
+        #[cfg(feature = "devtools")]
         "dev-imgedit-live" => std::process::exit(devtools::imgedit_live(std::path::Path::new(&std::env::args().nth(2).unwrap_or_else(|| ".".into())))),
         #[cfg(feature = "devtools")]
         "dev-exclude-check" => std::process::exit(devtools::exclude_check(std::path::Path::new(&std::env::args().nth(2).unwrap_or_else(|| ".".into())))),
