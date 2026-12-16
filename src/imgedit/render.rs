@@ -22,6 +22,15 @@ use super::{Btn, Drag, ImageEditor, Popover};
 pub(super) const TOP_H: f32 = 48.0;
 pub(super) const RAIL_W: f32 = 52.0;
 pub(super) const BOT_H: f32 = 68.0;
+/// Straighten slider in the Crop bar: whole width, inset before the track, label after it.
+const SLIDER_W: f32 = 140.0;
+const SLIDER_INSET: f32 = 8.0;
+const SLIDER_LABEL: f32 = 40.0;
+
+/// Left and right end of the straighten slider's track (−45° … 45°) inside its control rect.
+pub(super) fn slider_track(r: Rect, s: f32) -> (f32, f32) {
+    (r.x0 + SLIDER_INSET * s, r.x1 - SLIDER_LABEL * s)
+}
 
 pub(super) struct Layout {
     pub bottom_bar: Rect,
@@ -217,6 +226,17 @@ impl ImageEditor {
 
     /// Screen rect of what the active mode edits (mirror output, crop box, region), whose edges
     /// and handles the pill must leave free.
+    /// Floating-bar controls stay in place when they have nothing to act on; these are shown
+    /// dimmed and ignore the pointer: the fill until straighten or an outward crop exposes
+    /// background, Region's Apply until the selection is lifted.
+    pub(super) fn pill_enabled(&self, b: Btn) -> bool {
+        match b {
+            Btn::CropFill(_) => self.model.crop.as_ref().is_some_and(|c| c.exposes_background(self.model.w(), self.model.h())),
+            Btn::ModeApply if self.model.crop.is_none() && self.model.mirror.is_none() => self.model.region.patch.is_some(),
+            _ => true,
+        }
+    }
+
     fn pill_focus(&self, well: Rect) -> Option<Rect> {
         if let Some(m) = &self.model.mirror {
             let (ow, oh) = m.out_size(self.model.w(), self.model.h());
@@ -262,17 +282,17 @@ impl ImageEditor {
             seq.push(P::Sep);
             seq.push(P::B(Btn::ModeCancel, tw("Cancel")));
             seq.push(P::B(Btn::ModeApply, tw("Apply")));
-        } else if let Some(c) = &self.model.crop {
+        } else if self.model.crop.is_some() {
             seq.push(P::Seg(ASPECT_PRESETS.iter().map(|&p| (Btn::CropAspect(p), tw(p.label()))).collect()));
             seq.push(P::Sep);
-            seq.push(P::Slider((112.0 * s).round()));
-            if c.exposes_background(self.model.w(), self.model.h()) {
-                seq.push(P::Sep);
-                let sw = (24.0 * s).round();
-                seq.push(P::B(Btn::CropFill(BgFill::Transparent), sw));
-                seq.push(P::B(Btn::CropFill(BgFill::White), sw));
-                seq.push(P::B(Btn::CropFill(BgFill::Black), sw));
-            }
+            seq.push(P::Slider((SLIDER_W * s).round()));
+            // The bar keeps one layout for the whole mode: a control that appeared mid-drag
+            // would widen it, re-centre it and move the slider out from under the pointer.
+            seq.push(P::Sep);
+            let sw = (24.0 * s).round();
+            seq.push(P::B(Btn::CropFill(BgFill::Transparent), sw));
+            seq.push(P::B(Btn::CropFill(BgFill::White), sw));
+            seq.push(P::B(Btn::CropFill(BgFill::Black), sw));
             seq.push(P::Sep);
             seq.push(P::B(Btn::CropReset, tw("Reset")));
             seq.push(P::B(Btn::ModeCancel, tw("Cancel")));
@@ -285,11 +305,9 @@ impl ImageEditor {
             seq.push(P::Sep);
             seq.push(P::B(Btn::RegionDup, tw("Duplicate")));
             seq.push(P::B(Btn::RegionClear, tw("Clear")));
-            if self.model.region.patch.is_some() {
-                seq.push(P::Sep);
-                seq.push(P::B(Btn::ModeCancel, tw("Cancel")));
-                seq.push(P::B(Btn::ModeApply, tw("Apply")));
-            }
+            seq.push(P::Sep);
+            seq.push(P::B(Btn::ModeCancel, tw("Cancel")));
+            seq.push(P::B(Btn::ModeApply, tw("Apply")));
         } else {
             return Pill { rect: None, items: Vec::new(), slider: None, tracks: Vec::new() };
         }
@@ -977,7 +995,7 @@ impl ImageEditor {
 
             match b {
                 Btn::Copy => {
-                    accent_button(g, t, *r, "Copy", st, s);
+                    accent_button(g, t, *r, "Copy", st, s, true);
                     continue;
                 }
                 Btn::Save => {
@@ -1117,14 +1135,13 @@ impl ImageEditor {
                 continue;
             }
             if *b == Btn::ModeApply {
-                accent_button(g, t, *r, "Apply", st, s);
+                accent_button(g, t, *r, "Apply", st, s, self.pill_enabled(*b));
                 continue;
             }
 
             if *b == Btn::CropAngle {
                 if let Some(c) = &self.model.crop {
-                    let track_x0 = r.x0 + 8.0 * s;
-                    let track_x1 = r.x1 - 36.0 * s;
+                    let (track_x0, track_x1) = slider_track(*r, s);
                     let cy = r.cy();
                     let mid = (track_x0 + track_x1) * 0.5;
                     let frac = (c.angle_deg + 45.0) / 90.0;
@@ -1136,7 +1153,8 @@ impl ImageEditor {
                     g.line(Pt::new(mid, cy - 4.0 * s), Pt::new(mid, cy + 4.0 * s), 1.0, t.text2);
                     g.fill_circle(Pt::new(kx, cy), 6.0 * s, t.accent);
                     g.stroke_circle(Pt::new(kx, cy), 6.0 * s, 1.5 * s, Color::hex(0xFFFFFF));
-                    let deg = format!("{:.0}°", c.angle_deg);
+                    // Tenths while they matter (the arrow keys step by 0.1°).
+                    let deg = if c.angle_deg.abs() < 9.95 { format!("{:.1}°", c.angle_deg) } else { format!("{:.0}°", c.angle_deg) };
                     g.text(&deg, Rect::new(track_x1 + 4.0 * s, r.y0, r.x1, r.y1), 11.5 * s, W_SEMIBOLD, t.text, Align::Right);
                 }
                 continue;
@@ -1156,6 +1174,10 @@ impl ImageEditor {
                     if on { 2.0 * s } else { 1.0 },
                     if on { t.accent } else { t.strong },
                 );
+                if !self.pill_enabled(*b) {
+                    // Nothing to fill yet: faded into the bar.
+                    g.fill_rrect(sq.inflate(2.0 * s), 5.0 * s, flyout_bg(t).alpha(0.62));
+                }
                 continue;
             }
 
@@ -1298,17 +1320,21 @@ impl ImageEditor {
         let h = (lh + 10.0 * s).round();
         let (ww, wh) = (self.size.0 as f32, self.size.1 as f32);
         let bounds = Rect::xywh(6.0 * s, 6.0 * s, ww - 12.0 * s, wh - 12.0 * s);
-        let y = if anchor.y1 + 8.0 * s + h <= bounds.y1 {
-            anchor.y1 + 8.0 * s
+        // Beside a left-rail button (below it would cover the next one), else below or above.
+        let r = if anchor.x1 <= (RAIL_W * s).round() + 1.0 {
+            Rect::xywh((anchor.x1 + 8.0 * s).round(), (anchor.cy() - h * 0.5).round(), w, h)
         } else {
-            anchor.y0 - 8.0 * s - h
-        };
-        let r = Rect::xywh((anchor.cx() - w * 0.5).round(), y.round(), w, h).clamp_into(&bounds);
-        g.shadow(r, 6.0 * s, 8.0 * s, 0.25, 2.0 * s);
-        g.fill_rrect(r, 6.0 * s, Color::hexa(0x2A2A30, 0.98));
-        g.text(label, Rect::new(r.x0 + pad, r.y0, r.x1, r.y1), fs, W_MEDIUM, ov_theme::TEXT, Align::Left);
+            let y = if anchor.y1 + 8.0 * s + h <= bounds.y1 { anchor.y1 + 8.0 * s } else { anchor.y0 - 8.0 * s - h };
+            Rect::xywh((anchor.cx() - w * 0.5).round(), y.round(), w, h)
+        }
+        .clamp_into(&bounds);
+        let t = &self.theme;
+        g.shadow(r, 6.0 * s, 8.0 * s, if t.dark { 0.25 } else { 0.14 }, 2.0 * s);
+        g.fill_rrect(r, 6.0 * s, flyout_bg(t));
+        g.stroke_rrect(r.inflate(-0.5), 6.0 * s - 0.5, 1.0, t.stroke_top);
+        g.text(label, Rect::new(r.x0 + pad, r.y0, r.x1, r.y1), fs, W_MEDIUM, t.text, Align::Left);
         if !key.is_empty() {
-            g.text(key, Rect::new(r.x0, r.y0, r.x1 - pad, r.y1), fs, W_MEDIUM, ov_theme::TEXT_DIM, Align::Right);
+            g.text(key, Rect::new(r.x0, r.y0, r.x1 - pad, r.y1), fs, W_MEDIUM, t.text2, Align::Right);
         }
     }
 
@@ -1329,7 +1355,7 @@ impl ImageEditor {
             Align::Left,
         );
         let st = |b: Btn| State { hover: self.hover == Some(b), pressed: self.pressed == Some(b) && self.hover == Some(b) };
-        accent_button(g, t, discard, "Discard", st(Btn::DlgDiscard), s);
+        accent_button(g, t, discard, "Discard", st(Btn::DlgDiscard), s, true);
         fluent::button(g, t, keep, "Keep editing", st(Btn::DlgKeep), s);
     }
 }
@@ -1359,8 +1385,10 @@ fn mirror_side_label(axis: MirrorAxis, dir: MirrorDir) -> &'static str {
     }
 }
 
-fn accent_button(g: &Gfx, t: &Theme, r: Rect, label: &str, st: State, s: f32) {
-    let fill = if st.pressed {
+fn accent_button(g: &Gfx, t: &Theme, r: Rect, label: &str, st: State, s: f32, enabled: bool) {
+    let fill = if !enabled {
+        t.control
+    } else if st.pressed {
         t.accent_pressed
     } else if st.hover {
         t.accent_hover
@@ -1369,14 +1397,21 @@ fn accent_button(g: &Gfx, t: &Theme, r: Rect, label: &str, st: State, s: f32) {
     };
     g.fill_rrect(r, fluent::RADIUS * s, fill);
     let size = if r.h() < 31.0 * s { 12.5 } else { 14.0 };
-    g.text(label, r, size * s, W_SEMIBOLD, t.on_accent, Align::Center);
+    g.text(label, r, size * s, W_SEMIBOLD, if enabled { t.on_accent } else { t.disabled }, Align::Center);
+}
+
+fn flyout_bg(t: &Theme) -> Color {
+    if t.dark {
+        Color::hex(0x2C2C2C)
+    } else {
+        Color::hex(0xF9F9F9)
+    }
 }
 
 /// Fluent theme-aware floating surface (exact match to recording editor menus).
 fn draw_flyout(g: &Gfx, t: &Theme, r: Rect, rad: f32, s: f32) {
     g.shadow(r, rad, 16.0 * s, if t.dark { 0.35 } else { 0.16 }, 4.0 * s);
-    let bg = if t.dark { Color::hex(0x2C2C2C) } else { Color::hex(0xF9F9F9) };
-    g.fill_rrect(r, rad, bg);
+    g.fill_rrect(r, rad, flyout_bg(t));
     g.stroke_rrect(r.inflate(-0.5), rad - 0.5, 1.0, t.stroke_top);
 }
 
@@ -1438,6 +1473,12 @@ fn tooltip_for(b: Btn) -> (&'static str, &'static str) {
         Btn::MirrorSide(MirrorAxis::Horizontal, MirrorDir::Reverse) => ("Bottom onto the top", ""),
         Btn::MirrorMode(MirrorMode::Replace) => ("Keep the size", ""),
         Btn::MirrorMode(MirrorMode::Extend) => ("Keep one side and add its mirror", ""),
+        Btn::CropAngle => ("Straighten (double-click: 0°)", "Left / Right"),
+        Btn::CropFill(BgFill::Transparent) => ("Transparent outside the image", ""),
+        Btn::CropFill(BgFill::White) => ("White outside the image", ""),
+        Btn::CropFill(BgFill::Black) => ("Black outside the image", ""),
+        Btn::ModeCancel => ("Cancel", "Esc"),
+        Btn::ModeApply => ("Apply", "Enter"),
         Btn::DimPill => ("Click to resize image", ""),
         Btn::ZoomOut => ("Zoom out", "Ctrl+-"),
         Btn::ZoomReset => ("Reset to 100%", "Ctrl+1"),

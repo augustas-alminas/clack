@@ -38,7 +38,7 @@ use crate::util::{hiword, loword, Color, Pt, Rect};
 
 pub use model::{Format, Model};
 use model::{AspectPreset, BgFill, CropState, MirrorState, ModeTool, PatchOp, ResizeField, ResizePopover, Snapshot};
-use render::{Layout, BOT_H, RAIL_W, TOP_H};
+use render::{slider_track, Layout, BOT_H, RAIL_W, TOP_H};
 
 const WINDOW_STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 const MIN_W: f32 = 760.0;
@@ -191,6 +191,9 @@ pub struct ImageEditor {
     confirm: bool,
     icons: Option<(HICON, HICON)>,
     drawn: Option<u64>,
+    /// Zoom Crop or Mirror fitted the view to when it opened from a fitted view; leaving the
+    /// mode fits again unless the zoom was changed in between.
+    mode_zoom: Option<f32>,
     #[cfg(feature = "devtools")]
     pub timing: (bool, f64, f64),
 }
@@ -279,6 +282,7 @@ impl ImageEditor {
             confirm: false,
             icons: None,
             drawn: None,
+            mode_zoom: None,
             #[cfg(feature = "devtools")]
             timing: (false, 0.0, 0.0),
         })
@@ -928,7 +932,7 @@ impl ImageEditor {
         }
         if let Some(pr) = l.pill {
             if pr.contains(p) {
-                return l.pill_items.iter().find(|(_, r)| r.contains(p)).map(|(b, _)| *b);
+                return l.pill_items.iter().find(|(b, r)| r.contains(p) && self.pill_enabled(*b)).map(|(b, _)| *b);
             }
         }
         l.items.iter().find(|(_, r)| r.contains(p)).map(|(b, _)| *b)
@@ -1124,14 +1128,15 @@ impl ImageEditor {
             }
             Drag::CropAngle => {
                 if let (Some(sr), Some(c)) = (l.pill_slider, &mut self.model.crop) {
-                    let x0 = sr.x0 + 8.0 * s;
-                    let x1 = sr.x1 - 36.0 * s;
+                    let (x0, x1) = slider_track(sr, s);
                     let frac = ((p.x - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
                     let mut deg = frac * 90.0 - 45.0;
-                    if !alt && deg.abs() < 1.2 {
+                    // Sticks at 0° only within the pixel either side of the centre, so small
+                    // tilts (what straightening is for) stay reachable.
+                    if !alt && deg.abs() < 0.6 {
                         deg = 0.0;
                     }
-                    c.set_angle(deg, iw, ih);
+                    c.set_angle((deg * 10.0).round() / 10.0, iw, ih);
                 }
             }
             Drag::MirrorAxis { start, orig_pos, moved } => {
@@ -1644,7 +1649,7 @@ impl ImageEditor {
             }
             Btn::Crop => {
                 if self.model.crop.is_some() {
-                    self.cancel_active_mode();
+                    self.cancel_active_mode(g);
                 } else {
                     self.leave_image_modes(g);
                     self.commit_text();
@@ -1653,15 +1658,12 @@ impl ImageEditor {
                     self.model.tool = ModeTool::Crop;
                     self.model.selected = None;
                     self.popover = Popover::None;
-                    if self.model.camera.fit_mode {
-                        let l = self.layout(g);
-                        self.model.camera.fit(l.well, self.model.w(), self.model.h(), 64.0 * self.s(), true);
-                    }
+                    self.fit_for_mode(g);
                 }
             }
             Btn::Mirror => {
                 if self.model.mirror.is_some() {
-                    self.cancel_active_mode();
+                    self.cancel_active_mode(g);
                 } else {
                     self.leave_image_modes(g);
                     self.commit_text();
@@ -1670,16 +1672,13 @@ impl ImageEditor {
                     self.model.tool = ModeTool::Mirror;
                     self.model.selected = None;
                     self.popover = Popover::None;
-                    if self.model.camera.fit_mode {
-                        let l = self.layout(g);
-                        self.model.camera.fit(l.well, self.model.w(), self.model.h(), 64.0 * self.s(), true);
-                    }
+                    self.fit_for_mode(g);
                 }
             }
             Btn::Region => {
                 // Like Crop and Mirror: the mode's own button turns it off without applying.
                 if self.model.tool == ModeTool::Region {
-                    self.cancel_active_mode();
+                    self.cancel_active_mode(g);
                     self.model.tool = ModeTool::Annot(Tool::Select);
                 } else {
                     self.leave_image_modes(g);
@@ -1715,8 +1714,13 @@ impl ImageEditor {
                 }
             }
             Btn::MirrorMode(mode) => {
+                let (w, h) = (self.model.w(), self.model.h());
+                let before = self.model.mirror.as_ref().map(|m| m.out_size(w, h));
                 if let Some(m) = &mut self.model.mirror {
                     m.mode = mode;
+                }
+                if let Some(b) = before {
+                    self.keep_mirror_side(b);
                 }
             }
             Btn::CropAspect(preset) => {
@@ -1735,7 +1739,7 @@ impl ImageEditor {
             }
             Btn::RegionDup => self.duplicate_region(g),
             Btn::RegionClear => self.delete_region(g),
-            Btn::ModeCancel => self.cancel_active_mode(),
+            Btn::ModeCancel => self.cancel_active_mode(g),
             Btn::ModeApply => self.apply_active_mode(g),
             Btn::ResizeW => {
                 if let Some(rp) = &mut self.model.resize {
@@ -1846,9 +1850,16 @@ impl ImageEditor {
         let Some(m) = &mut self.model.mirror else { return };
         let before = m.out_size(iw, ih);
         m.set_pos(raw, iw, ih, snap_tol, allow_snap);
-        if m.mode != MirrorMode::Extend {
-            return;
+        if m.mode == MirrorMode::Extend {
+            self.keep_mirror_side(before);
         }
+    }
+
+    /// Pans so the kept side of the mirror (left / top for Forward, right / bottom for
+    /// Reverse) stays where it is on screen while the output changes size from `before`.
+    fn keep_mirror_side(&mut self, before: (u32, u32)) {
+        let (iw, ih) = (self.model.w(), self.model.h());
+        let Some(m) = &self.model.mirror else { return };
         let after = m.out_size(iw, ih);
         let sign = if m.dir == MirrorDir::Forward { 0.5 } else { -0.5 };
         let z = self.model.camera.zoom;
@@ -1856,6 +1867,28 @@ impl ImageEditor {
         if d.x != 0.0 || d.y != 0.0 {
             self.model.camera.pan = self.model.camera.pan.add(d);
             self.model.camera.fit_mode = false;
+        }
+    }
+
+    /// Opening Crop or Mirror from a fitted view fits again with room for the handles and
+    /// the floating bar.
+    fn fit_for_mode(&mut self, g: &Gfx) {
+        self.mode_zoom = None;
+        if self.model.camera.fit_mode {
+            let l = self.layout(g);
+            self.model.camera.fit(l.well, self.model.w(), self.model.h(), 64.0 * self.s(), true);
+            self.mode_zoom = Some(self.model.camera.zoom);
+        }
+    }
+
+    /// Leaving Crop or Mirror (applied or not) undoes `fit_for_mode`: a snip that fits is
+    /// back at a crisp 100%. Not when the zoom was changed meanwhile.
+    fn end_mode_view(&mut self, g: &Gfx) {
+        if let Some(z) = self.mode_zoom.take() {
+            if (self.model.camera.zoom - z).abs() < 1e-4 {
+                let l = self.layout(g);
+                self.model.camera.fit(l.well, self.model.w(), self.model.h(), 24.0 * self.s(), true);
+            }
         }
     }
 
@@ -1899,6 +1932,7 @@ impl ImageEditor {
                 self.set_title(None);
             }
             self.model.tool = ModeTool::Annot(Tool::Select);
+            self.end_mode_view(g);
             return;
         }
         if let Some(c) = self.model.crop.take() {
@@ -1913,10 +1947,7 @@ impl ImageEditor {
             self.preview_bmp = None;
             self.sync_gpu(g);
             self.set_title(None);
-            if self.model.camera.fit_mode {
-                let l = self.layout(g);
-                self.model.camera.fit(l.well, self.model.w(), self.model.h(), 24.0 * self.s(), true);
-            }
+            self.end_mode_view(g);
             self.model.tool = ModeTool::Annot(Tool::Select);
             return;
         }
@@ -1926,10 +1957,11 @@ impl ImageEditor {
         }
     }
 
-    fn cancel_active_mode(&mut self) {
+    fn cancel_active_mode(&mut self, g: &Gfx) {
         if self.model.mirror.take().is_some() || self.model.crop.take().is_some() {
             self.preview_bmp = None;
             self.model.tool = ModeTool::Annot(Tool::Select);
+            self.end_mode_view(g);
             return;
         }
         if self.model.cancel_patch() {
@@ -2152,7 +2184,18 @@ impl ImageEditor {
             }
         }
 
-        // Arrow nudging in Mirror mode (1 px, Shift = 10 px) or Floating Patch
+        // Arrow nudging: the straighten angle in Crop (0.1°, Shift = 1°), the split in Mirror
+        // (1 px, Shift = 10 px), a floating patch.
+        if !alt && !ctrl && matches!(vk, VK_LEFT | VK_RIGHT) && self.text.is_none() {
+            let (w, h) = (self.model.w(), self.model.h());
+            if let Some(c) = &mut self.model.crop {
+                let step = if shift { 1.0 } else { 0.1 };
+                let d = if vk == VK_LEFT { -step } else { step };
+                c.set_angle(((c.angle_deg + d) * 10.0).round() / 10.0, w, h);
+                self.invalidate();
+                return ImgEditorAction::None;
+            }
+        }
         if !alt && !ctrl && matches!(vk, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN) {
             let step = if shift { 10 } else { 1 };
             if let Some(m) = &self.model.mirror {
@@ -2193,7 +2236,7 @@ impl ImageEditor {
                     self.release_mouse();
                     self.cancel_drag();
                 } else if self.model.mirror.is_some() || self.model.crop.is_some() || self.model.region.patch.is_some() || self.model.region.rect.is_some() {
-                    self.cancel_active_mode();
+                    self.cancel_active_mode(g);
                 } else if self.model.selected.is_some() {
                     self.model.selected = None;
                 } else if self.model.tool == ModeTool::Eyedropper {
@@ -2604,14 +2647,14 @@ impl ImageEditor {
     }
 
     pub fn dev_enter_mirror(&mut self, g: &Gfx, axis: MirrorAxis, pos: i32, dir: MirrorDir, mode: MirrorMode) {
-        self.cancel_active_mode();
+        self.cancel_active_mode(g);
         self.prepare_mode_preview(g);
         self.model.mirror = Some(MirrorState { axis, pos, dir, mode, snapped: false });
         self.model.tool = ModeTool::Mirror;
     }
 
     pub fn dev_enter_crop(&mut self, g: &Gfx, rect: Rect, angle_deg: f32, fill: BgFill) {
-        self.cancel_active_mode();
+        self.cancel_active_mode(g);
         self.prepare_mode_preview(g);
         self.model.crop = Some(CropState { rect, angle_deg, aspect: AspectPreset::Free, fill, custom_rect: true });
         self.model.tool = ModeTool::Crop;
@@ -2682,7 +2725,7 @@ impl ImageEditor {
     }
 
     pub fn dev_enter_region_patch(&mut self, g: &Gfx, rect: Rect) {
-        self.cancel_active_mode();
+        self.cancel_active_mode(g);
         self.model.tool = ModeTool::Region;
         self.model.region.rect = Some(rect);
         if self.model.lift_region(true) {
