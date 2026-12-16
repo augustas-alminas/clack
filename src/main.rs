@@ -113,6 +113,8 @@ fn main() {
         #[cfg(feature = "devtools")]
         "dev-imgedit" => std::process::exit(devtools::imgedit_harness(std::path::Path::new(&std::env::args().nth(2).unwrap_or_else(|| ".".into())))),
         #[cfg(feature = "devtools")]
+        "dev-imgedit-live" => std::process::exit(devtools::imgedit_live(std::path::Path::new(&std::env::args().nth(2).unwrap_or_else(|| ".".into())))),
+        #[cfg(feature = "devtools")]
         "dev-exclude-check" => std::process::exit(devtools::exclude_check(std::path::Path::new(&std::env::args().nth(2).unwrap_or_else(|| ".".into())))),
         #[cfg(feature = "devtools")]
         "dev-hotkey" => std::process::exit(devtools::hotkey_free(&std::env::args().nth(2).unwrap_or_default())),

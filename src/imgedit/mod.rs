@@ -2737,6 +2737,110 @@ impl ImageEditor {
             self.sync_gpu(g);
         }
     }
+
+    /// Client-pixel rectangle of a control or of something on the canvas, for the live
+    /// harness's synthetic pointer: `rail:<crop|mirror|region|rotccw|rotcw|fliph|flipv>`,
+    /// `tool:<select|pen|arrow|rect|text>`, `pill:<replace|extend|apply|cancel|lr|rl|tb|bt|dup>`,
+    /// `bar:<undo|redo|save|copy|fit|dim|png|jpg>`, `slider` (the straighten track's usable
+    /// span), `axis` (the mirror split as drawn), `crop`, `region`, `patch`, `image`, `well`, `pill`.
+    pub fn dev_rect(&self, g: &Gfx, what: &str) -> Option<Rect> {
+        let l = self.layout(g);
+        let btn = |b: Btn| l.items.iter().chain(&l.pill_items).chain(&l.pop_items).find(|(x, _)| *x == b).map(|(_, r)| *r);
+        let s = self.s();
+        let (iw, ih) = (self.model.w(), self.model.h());
+        Some(match what {
+            "rail:crop" => btn(Btn::Crop)?,
+            "rail:mirror" => btn(Btn::Mirror)?,
+            "rail:region" => btn(Btn::Region)?,
+            "rail:rotccw" => btn(Btn::RotCcw)?,
+            "rail:rotcw" => btn(Btn::RotCw)?,
+            "rail:fliph" => btn(Btn::FlipH)?,
+            "rail:flipv" => btn(Btn::FlipV)?,
+            "tool:select" => btn(Btn::AnnotTool(Tool::Select))?,
+            "tool:pen" => btn(Btn::AnnotTool(Tool::Pen))?,
+            "tool:arrow" => btn(Btn::AnnotTool(Tool::Arrow))?,
+            "tool:rect" => btn(Btn::AnnotTool(Tool::Rect))?,
+            "tool:text" => btn(Btn::AnnotTool(Tool::Text))?,
+            "pill:replace" => btn(Btn::MirrorMode(MirrorMode::Replace))?,
+            "pill:extend" => btn(Btn::MirrorMode(MirrorMode::Extend))?,
+            "pill:apply" => btn(Btn::ModeApply)?,
+            "pill:cancel" => btn(Btn::ModeCancel)?,
+            "pill:lr" => btn(Btn::MirrorSide(MirrorAxis::Vertical, MirrorDir::Forward))?,
+            "pill:rl" => btn(Btn::MirrorSide(MirrorAxis::Vertical, MirrorDir::Reverse))?,
+            "pill:tb" => btn(Btn::MirrorSide(MirrorAxis::Horizontal, MirrorDir::Forward))?,
+            "pill:bt" => btn(Btn::MirrorSide(MirrorAxis::Horizontal, MirrorDir::Reverse))?,
+            "pill:dup" => btn(Btn::RegionDup)?,
+            "bar:undo" => btn(Btn::Undo)?,
+            "bar:redo" => btn(Btn::Redo)?,
+            "bar:save" => btn(Btn::Save)?,
+            "bar:copy" => btn(Btn::Copy)?,
+            "bar:fit" => btn(Btn::ZoomFit)?,
+            "bar:dim" => btn(Btn::DimPill)?,
+            "bar:png" => btn(Btn::FmtPng)?,
+            "bar:jpg" => btn(Btn::FmtJpg)?,
+            "slider" => {
+                let sr = l.pill_slider?;
+                let (x0, x1) = slider_track(sr, s);
+                Rect::new(x0, sr.y0, x1, sr.y1)
+            }
+            "axis" => {
+                let m = self.model.mirror.as_ref()?;
+                let (ow, oh) = m.out_size(iw, ih);
+                let r = self.model.camera.image_rect(l.well, ow, oh);
+                let z = self.model.camera.zoom;
+                match (m.axis, m.mode) {
+                    (MirrorAxis::Vertical, MirrorMode::Replace) => Rect::new(r.x0 + m.pos as f32 * z, r.y0, r.x0 + m.pos as f32 * z, r.y1),
+                    (MirrorAxis::Vertical, MirrorMode::Extend) => Rect::new(r.cx(), r.y0, r.cx(), r.y1),
+                    (MirrorAxis::Horizontal, MirrorMode::Replace) => Rect::new(r.x0, r.y0 + m.pos as f32 * z, r.x1, r.y0 + m.pos as f32 * z),
+                    (MirrorAxis::Horizontal, MirrorMode::Extend) => Rect::new(r.x0, r.cy(), r.x1, r.cy()),
+                }
+            }
+            "crop" => self.rect_to_screen(l.well, self.model.crop.as_ref()?.rect),
+            "region" => self.rect_to_screen(l.well, self.model.region.rect?),
+            "patch" => self.rect_to_screen(l.well, self.model.region.patch.as_ref()?.rect),
+            "image" => self.model.camera.image_rect(l.well, iw, ih),
+            "well" => l.well,
+            "pill" => l.pill?,
+            "dlg:discard" => l.dialog?.1,
+            "dlg:keep" => l.dialog?.2,
+            _ => return None,
+        })
+    }
+
+    /// One line of editor state for the live harness's report.
+    pub fn dev_state(&self) -> String {
+        let m = &self.model;
+        format!(
+            "{:?} {}x{} zoom {:.2}{}{}{}{} annots {} undo {} redo {} dpi {}",
+            m.tool,
+            m.w(),
+            m.h(),
+            m.camera.zoom,
+            if m.mirror.is_some() { " +mirror" } else { "" },
+            m.crop.as_ref().map(|c| format!(" +crop {:.1}°", c.angle_deg)).unwrap_or_default(),
+            if m.region.rect.is_some() { " +selection" } else { "" },
+            if m.region.patch.is_some() { " +patch" } else { "" },
+            m.annots.len(),
+            m.can_undo(),
+            m.can_redo(),
+            self.dpi,
+        )
+    }
+
+    /// Forces a light or dark theme (`None` follows the system again), as a theme change would.
+    pub fn dev_set_theme(&mut self, dark: Option<bool>) {
+        self.theme = match dark {
+            Some(d) => Theme::new(d, None),
+            None => Theme::system(),
+        };
+        self.apply_window_theme();
+        self.drawn = None;
+        self.invalidate();
+    }
+
+    pub fn dev_is_dark(&self) -> bool {
+        self.theme.dark
+    }
 }
 
 #[allow(dead_code)]

@@ -14,7 +14,7 @@ path = "src/main.rs"
 [features]
 # Developer harness: `clack --dev <dir>` renders UI states offscreen and runs the export
 # pipeline headlessly. Not part of normal builds.
-devtools = ["dep:png"]
+devtools = ["dep:png", "windows/Win32_System_ProcessStatus"]
 
 [dependencies]
 png = { version = "0.18", optional = true }
