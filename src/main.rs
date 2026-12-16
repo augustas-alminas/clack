@@ -22,6 +22,8 @@ mod export;
 mod gfx;
 mod hotkey;
 mod icons;
+mod imageio;
+mod imgedit;
 mod mp4;
 mod overlay;
 mod pngfast;
@@ -61,6 +63,7 @@ Usage:
 In the overlay:
   Drag              Select an area (click = snap to window or screen)
   Tab / Shift+Tab   Area, Window, Screen   Ctrl+R  Switch snip / record
+  Ctrl+E            Open in image editor
   Ctrl+C / Enter    Save PNG and copy the file to the clipboard
   Ctrl+S            Save only          Esc     Close
   V P H A L R E T N B   Tools          1-8     Colors     [ ]  Size
@@ -107,6 +110,10 @@ fn main() {
         "dev-gif-bench" => std::process::exit(devtools::gif_bench(std::path::Path::new(&std::env::args().nth(2).unwrap_or_else(|| ".".into())))),
         #[cfg(feature = "devtools")]
         "dev-editor-bench" => std::process::exit(devtools::editor_bench(std::path::Path::new(&std::env::args().nth(2).unwrap_or_else(|| ".".into())))),
+        #[cfg(feature = "devtools")]
+        "dev-imgedit" => std::process::exit(devtools::imgedit_harness(std::path::Path::new(&std::env::args().nth(2).unwrap_or_else(|| ".".into())))),
+        #[cfg(feature = "devtools")]
+        "dev-imgedit-live" => std::process::exit(devtools::imgedit_live(std::path::Path::new(&std::env::args().nth(2).unwrap_or_else(|| ".".into())))),
         #[cfg(feature = "devtools")]
         "dev-exclude-check" => std::process::exit(devtools::exclude_check(std::path::Path::new(&std::env::args().nth(2).unwrap_or_else(|| ".".into())))),
         #[cfg(feature = "devtools")]

@@ -30,7 +30,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Matrix3x2;
 
-use crate::annot::{Annot, Mosaic, Shape, Tool, TOOLS};
+use crate::annot::{grip_cursor, grips, handle_cursor, reshape, update_shape, Annot, Grip, Handle, Mosaic, Restyle, Shape, Tool, TOOLS};
 use crate::capture::Capture;
 use crate::config::{Config, UiState};
 use crate::crosshair::Crosshair;
@@ -57,6 +57,7 @@ pub enum Btn {
     Style,
     Undo,
     Redo,
+    Edit,
     Save,
     Copy,
     Close,
@@ -105,6 +106,8 @@ pub struct Keys {
     pub mode_next: Option<Hotkey>,
     /// Switches between snipping and recording.
     pub snip_record: Option<Hotkey>,
+    /// Opens the selected area in the image editor.
+    pub edit: Option<Hotkey>,
     /// Tool keys, in `TOOLS` order.
     pub tools: [Option<Hotkey>; TOOLS.len()],
 }
@@ -254,18 +257,6 @@ fn rk(r: Rect) -> [i32; 4] {
     [(r.x0 * 4.0) as i32, (r.y0 * 4.0) as i32, (r.x1 * 4.0) as i32, (r.y1 * 4.0) as i32]
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Handle {
-    N,
-    S,
-    E,
-    W,
-    NE,
-    NW,
-    SE,
-    SW,
-}
-
 enum Drag {
     None,
     Select { start: Pt, moved: bool },
@@ -279,76 +270,6 @@ enum Drag {
     MoveAnnot { index: Option<usize>, start: Pt, shift: Pt, moved: bool, before: Vec<Annot> },
     /// Select tool: dragging a grip of annotation `index` (its shape was `orig`).
     Reshape { index: usize, grip: Grip, start: Pt, orig: Shape, moved: bool, before: Vec<Annot> },
-}
-
-/// What a style change gives the selected annotation.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Restyle {
-    Color,
-    Size,
-}
-
-/// A point of a selected annotation that reshapes it: the ends of a line or arrow, the
-/// corners and sides of a rectangle, ellipse or pixelated area.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Grip {
-    Start,
-    End,
-    Side(Handle),
-}
-
-/// The grips of an annotation and where they are.
-fn grips(a: &Annot) -> Vec<(Grip, Pt)> {
-    match &a.shape {
-        Shape::Line(p, q) | Shape::Arrow(p, q) => vec![(Grip::Start, *p), (Grip::End, *q)],
-        Shape::Rect(p, q) | Shape::Ellipse(p, q) | Shape::Pixelate(p, q) => {
-            let r = Rect::from_pts(*p, *q);
-            vec![
-                (Grip::Side(Handle::NW), Pt::new(r.x0, r.y0)),
-                (Grip::Side(Handle::N), Pt::new(r.cx(), r.y0)),
-                (Grip::Side(Handle::NE), Pt::new(r.x1, r.y0)),
-                (Grip::Side(Handle::E), Pt::new(r.x1, r.cy())),
-                (Grip::Side(Handle::SE), Pt::new(r.x1, r.y1)),
-                (Grip::Side(Handle::S), Pt::new(r.cx(), r.y1)),
-                (Grip::Side(Handle::SW), Pt::new(r.x0, r.y1)),
-                (Grip::Side(Handle::W), Pt::new(r.x0, r.cy())),
-            ]
-        }
-        _ => Vec::new(),
-    }
-}
-
-/// `orig` with grip `grip` dragged by `d` (Shift: lines snap to 45° steps).
-fn reshape(orig: &Shape, grip: Grip, d: Pt, shift: bool) -> Shape {
-    let end = |fixed: Pt, moved: Pt| if shift { snap_angle(fixed, moved.add(d)) } else { moved.add(d) };
-    match (orig, grip) {
-        (Shape::Line(a, b), Grip::Start) => Shape::Line(end(*b, *a), *b),
-        (Shape::Line(a, b), Grip::End) => Shape::Line(*a, end(*a, *b)),
-        (Shape::Arrow(a, b), Grip::Start) => Shape::Arrow(end(*b, *a), *b),
-        (Shape::Arrow(a, b), Grip::End) => Shape::Arrow(*a, end(*a, *b)),
-        (Shape::Rect(a, b) | Shape::Ellipse(a, b) | Shape::Pixelate(a, b), Grip::Side(h)) => {
-            let mut r = Rect::from_pts(*a, *b);
-            if matches!(h, Handle::W | Handle::NW | Handle::SW) {
-                r.x0 += d.x;
-            }
-            if matches!(h, Handle::E | Handle::NE | Handle::SE) {
-                r.x1 += d.x;
-            }
-            if matches!(h, Handle::N | Handle::NW | Handle::NE) {
-                r.y0 += d.y;
-            }
-            if matches!(h, Handle::S | Handle::SW | Handle::SE) {
-                r.y1 += d.y;
-            }
-            let (p, q) = (Pt::new(r.x0.min(r.x1), r.y0.min(r.y1)), Pt::new(r.x0.max(r.x1), r.y0.max(r.y1)));
-            match orig {
-                Shape::Rect(..) => Shape::Rect(p, q),
-                Shape::Ellipse(..) => Shape::Ellipse(p, q),
-                _ => Shape::Pixelate(p, q),
-            }
-        }
-        _ => orig.clone(),
-    }
 }
 
 struct TextEdit {
@@ -397,6 +318,8 @@ pub enum Action {
     Closed,
     /// Image rendered; save it (and optionally copy it).
     Export { bgra: Vec<u8>, w: u32, h: u32, copy: bool, anchor: Rect, scale: f32 },
+    /// Hand off the raw selected image and live annotations to the image editor window.
+    Edit { bgra: Vec<u8>, w: u32, h: u32, annots: Vec<Annot>, work: Rect },
     /// Record mode: start recording `region`. All rectangles in screen coordinates; `monitor`
     /// and `work` are the monitor the area lies on, `scale` its DPI scale.
     Record { region: Rect, monitor: Rect, work: Rect, scale: f32, fps: u32 },
@@ -445,6 +368,8 @@ pub struct Overlay {
     loupe_rgb: (u8, u8, u8),
     probe: Option<ColorProbe>,
     cfg_magnifier: bool,
+    /// The image editor is turned on in settings: show the Edit button and honour its key.
+    cfg_image_editor: bool,
     cfg_dim: f32,
     mode: Mode,
     /// Picking the area of a screen recording (see the module docs).
@@ -515,6 +440,7 @@ impl Overlay {
             loupe_rgb: (0, 0, 0),
             probe: None,
             cfg_magnifier: true,
+            cfg_image_editor: false,
             cfg_dim: 0.5,
             mode: Mode::from_id(&ui.mode),
             record: false,
@@ -726,6 +652,7 @@ impl Overlay {
 
     fn open(&mut self, g: &Gfx, cap: Capture, cfg: &Config) -> Result<()> {
         self.cfg_magnifier = cfg.magnifier;
+        self.cfg_image_editor = cfg.image_editor;
         self.cfg_dim = cfg.dim;
         self.crosshair.refresh();
         self.sel = None;
@@ -1004,6 +931,9 @@ impl Overlay {
             seq.push(E::B(Btn::Undo, btn));
             seq.push(E::B(Btn::Redo, btn));
             seq.push(E::Sep);
+            if self.cfg_image_editor {
+                seq.push(E::B(Btn::Edit, btn));
+            }
             seq.push(E::B(Btn::Save, btn));
             seq.push(E::B(Btn::Copy, copy_w));
             seq.push(E::B(Btn::Close, btn));
@@ -1828,6 +1758,7 @@ impl Overlay {
             }
             Btn::Undo => self.undo(),
             Btn::Redo => self.redo(),
+            Btn::Edit => return self.edit_action(g),
             Btn::Save => return self.export(g, false),
             Btn::Copy => return self.export(g, true),
             Btn::Close => self.start_close_now(),
@@ -1872,6 +1803,9 @@ impl Overlay {
         let key = vk.0 as u32;
         if self.keys.snip_record.is_some_and(|k| k.matches(key, ctrl, shift, alt)) {
             return (true, Action::Switch { record: !self.record });
+        }
+        if !self.record && self.keys.edit.is_some_and(|k| k.matches(key, ctrl, shift, alt)) {
+            return (true, self.edit_action(g));
         }
         if let Some(k) = self.keys.mode_next {
             let back = !k.has(MOD_SHIFT) && k.with_shift_toggled().matches(key, ctrl, shift, alt);
@@ -2374,6 +2308,57 @@ impl Overlay {
         Ok((px, w, h))
     }
 
+    /// Extracts the un-annotated selection pixels + translated live annotations for the image editor.
+    fn edit_action(&mut self, g: &Gfx) -> Action {
+        if self.record || !self.cfg_image_editor {
+            return Action::None;
+        }
+        self.commit_text();
+        if self.sel.is_none() {
+            if let Some(cap) = &self.cap {
+                self.sel = Some(self.snap.unwrap_or_else(|| cap.monitor_at(self.mouse).rect));
+            }
+        }
+        let Some(sel) = self.sel else { return Action::None };
+        let Some(cap) = &self.cap else { return Action::None };
+        let r = sel.round();
+        let Some(shot) = self.shot.as_ref() else { return Action::None };
+        let (w, h) = (r.w().max(1.0) as u32, r.h().max(1.0) as u32);
+        let bgra = match g.render_offscreen(w, h, || unsafe {
+            g.ctx.SetTransform(&Matrix3x2::translation(-r.x0, -r.y0));
+            g.ctx.DrawBitmap(
+                shot,
+                Some(&r.d2d()),
+                1.0,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                Some(&r.d2d()),
+                None,
+            );
+        }) {
+            Ok(px) => px,
+            Err(e) => {
+                crate::app::report_error(&format!("Opening the image editor failed: {e}"));
+                return Action::None;
+            }
+        };
+        let mut annots = self.annots.clone();
+        let shift = Pt::new(-r.x0, -r.y0);
+        for a in &mut annots {
+            a.translate(shift);
+        }
+        let mon = cap.monitor_at(r.center());
+        let (ox, oy) = (cap.origin_x as f32, cap.origin_y as f32);
+        self.drag = Drag::None;
+        self.popover = false;
+        Action::Edit {
+            bgra,
+            w,
+            h,
+            annots,
+            work: mon.work.offset(ox, oy),
+        }
+    }
+
     // ------------------------------------------------------------------ rendering
 
     /// Something is animating by time (not by input): keep painting.
@@ -2403,6 +2388,7 @@ impl Overlay {
         let bound = match b {
             Btn::Mode(_) => self.keys.mode_next,
             Btn::Snip | Btn::Record => self.keys.snip_record,
+            Btn::Edit => self.keys.edit,
             Btn::Tool(t) => self.keys.tool(t),
             _ => return (label, key.to_string()),
         };
@@ -2880,6 +2866,7 @@ impl Overlay {
                 }
                 Btn::Undo => g.icon(Icon::Undo, c, icon, fg),
                 Btn::Redo => g.icon(Icon::Redo, c, icon, fg),
+                Btn::Edit => g.icon(Icon::Edit, c, icon, fg),
                 Btn::Save => g.icon(Icon::Save, c, icon, fg),
                 Btn::Close => g.icon(Icon::Close, c, icon, fg),
                 _ => {}
@@ -3098,6 +3085,7 @@ fn tooltip_fixed(b: Btn) -> (&'static str, &'static str) {
         Btn::Style => ("Color & size", "1–8  [ ]"),
         Btn::Undo => ("Undo", "Ctrl+Z"),
         Btn::Redo => ("Redo", "Ctrl+Y"),
+        Btn::Edit => ("Edit image", ""),
         Btn::Save => ("Save to folder", "Ctrl+S"),
         Btn::Copy => ("Save & copy", "Ctrl+C"),
         Btn::Close => ("Close", "Esc"),
@@ -3108,59 +3096,6 @@ fn tooltip_fixed(b: Btn) -> (&'static str, &'static str) {
         Btn::Fps => ("Frame rate", ""),
         Btn::Swatch(_) | Btn::Size(_) | Btn::FpsOpt(_) => ("", ""),
     }
-}
-
-fn grip_cursor(g: Grip) -> PCWSTR {
-    match g {
-        Grip::Side(h) => handle_cursor(h),
-        _ => IDC_SIZEALL,
-    }
-}
-
-fn handle_cursor(h: Handle) -> PCWSTR {
-    match h {
-        Handle::N | Handle::S => IDC_SIZENS,
-        Handle::E | Handle::W => IDC_SIZEWE,
-        Handle::NW | Handle::SE => IDC_SIZENWSE,
-        Handle::NE | Handle::SW => IDC_SIZENESW,
-    }
-}
-
-/// Live update of the shape being drawn. Shift constrains angles / proportions.
-fn update_shape(shape: &mut Shape, p: Pt, shift: bool) {
-    match shape {
-        Shape::Pen(pts) | Shape::Highlighter(pts) => {
-            if shift {
-                let first = pts[0];
-                pts.clear();
-                pts.push(first);
-                pts.push(p);
-            } else if pts.last().is_none_or(|l| l.dist(p) >= 1.0) {
-                pts.push(p);
-            }
-        }
-        Shape::Line(a, b) | Shape::Arrow(a, b) => {
-            *b = if shift { snap_angle(*a, p) } else { p };
-        }
-        Shape::Rect(a, b) | Shape::Ellipse(a, b) | Shape::Pixelate(a, b) => {
-            *b = if shift { square(*a, p) } else { p };
-        }
-        _ => {}
-    }
-}
-
-fn snap_angle(a: Pt, p: Pt) -> Pt {
-    let d = p.sub(a);
-    let len = d.len();
-    let step = std::f32::consts::FRAC_PI_4;
-    let ang = (d.y.atan2(d.x) / step).round() * step;
-    Pt::new(a.x + ang.cos() * len, a.y + ang.sin() * len)
-}
-
-fn square(a: Pt, p: Pt) -> Pt {
-    let d = p.sub(a);
-    let m = d.x.abs().max(d.y.abs());
-    Pt::new(a.x + m * d.x.signum(), a.y + m * d.y.signum())
 }
 
 /// Brings the overlay to the foreground even when Windows' foreground lock would refuse

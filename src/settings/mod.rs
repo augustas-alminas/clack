@@ -9,7 +9,7 @@
 pub(crate) mod fluent;
 pub mod model;
 mod recorder;
-mod textbox;
+pub(crate) mod textbox;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -600,6 +600,12 @@ impl SettingsWindow {
                 "Snipping overlay",
                 vec![
                     Row::new(Icon::Search, "Magnifier", vec![("Pixel loupe next to the cursor while selecting".into(), Line::Normal)], Kind::Toggle(Field::Magnifier)),
+                    Row::new(
+                        Icon::Edit,
+                        "Image editor",
+                        vec![("Edit button in the snip toolbar, and Open image in the tray".into(), Line::Normal)],
+                        Kind::Toggle(Field::ImageEditor),
+                    ),
 
                     Row::new(Icon::Contrast, "Dim outside the selection", vec![("How dark the screen gets around your selection".into(), Line::Normal)], Kind::Slider(Id::Dim)),
                 ],
@@ -634,7 +640,7 @@ impl SettingsWindow {
     /// The "Overlay keys" page.
     fn overlay_rows(&self) -> Vec<(&'static str, Vec<Row>)> {
         let hk_desc = |slot: Slot, normal: &str| self.hk_desc(slot, normal);
-        let capture = vec![
+        let mut capture = vec![
             Row::new(
                 Icon::Area,
                 "Switch capture mode",
@@ -648,6 +654,15 @@ impl SettingsWindow {
                 Kind::Hotkey(Slot::SnipRecord),
             ),
         ];
+        // Only while the image editor is turned on (Settings › Snipping overlay).
+        if self.model.image_editor {
+            capture.push(Row::new(
+                Icon::Edit,
+                "Open in image editor",
+                hk_desc(Slot::Edit, "Open the selected area in the image editor window"),
+                Kind::Hotkey(Slot::Edit),
+            ));
+        }
         let tools = TOOLS.into_iter().map(|t| Row::new(t.icon(), t.label(), hk_desc(Slot::Tool(t), ""), Kind::Hotkey(Slot::Tool(t)))).collect();
         let reset = vec![Row::new(
             Icon::Undo,
@@ -2234,6 +2249,7 @@ impl SettingsWindow {
             "filename" => Id::FileName,
             "copyimage" => Id::Toggle(Field::CopyImage),
             "magnifier" => Id::Toggle(Field::Magnifier),
+            "image-editor" => Id::Toggle(Field::ImageEditor),
 
             "autostart" => Id::Toggle(Field::Autostart),
             "check-updates" => Id::Toggle(Field::CheckUpdates),

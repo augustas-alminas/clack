@@ -20,14 +20,16 @@ use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, ABO
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_SHIFT, VK_SNAPSHOT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::annot::TOOLS;
+use crate::annot::{Annot, TOOLS};
 use crate::capture::{self, Capture, Duplicator};
-use crate::clipboard::Payload;
+use crate::clipboard::{self, Payload};
 use crate::config::{self, Config, UiState};
 use crate::editor::{self, Editor, EditorAction};
 use crate::export::{self, Outcome, WM_EXPORT_DONE, WM_EXPORT_PROGRESS};
 use crate::gfx::Gfx;
 use crate::hotkey::{self, Hotkey};
+use crate::imageio::{self, ImageBuf};
+use crate::imgedit::{self, Format as ImgFormat, ImageEditor, ImgEditorAction};
 use crate::overlay::{self, Action, Overlay};
 use crate::recbar::{self, RecAction, RecUi};
 use crate::recfile::{Codec, Recording};
@@ -45,6 +47,7 @@ const SETTINGS_CLASS: PCWSTR = w!("clack.settings");
 const RECBAR_CLASS: PCWSTR = w!("clack.recbar");
 const RECBORDER_CLASS: PCWSTR = w!("clack.recborder");
 const EDITOR_CLASS: PCWSTR = w!("clack.editor");
+const IMGEDIT_CLASS: PCWSTR = w!("clack.imgedit");
 
 /// Posted by a second instance: wParam = Command.
 pub const WM_COMMAND_FROM_CLI: u32 = WM_APP + 2;
@@ -163,6 +166,10 @@ pub struct App {
     editors: Vec<Editor>,
     /// Export jobs writing a recording, and the editor each came from.
     rec_exports: Vec<(u64, HWND)>,
+    /// Open image editors (each snip / opened image gets its own window).
+    img_editors: Vec<ImageEditor>,
+    /// Export jobs writing an edited image, and the editor each came from.
+    img_exports: Vec<(u64, HWND)>,
     updater: updater::Channel,
     update_state: UpdateState,
     available_update: Option<Available>,
@@ -197,7 +204,7 @@ pub fn run(start: Start) -> i32 {
         let hinst: HINSTANCE = GetModuleHandleW(None).map(|m| m.into()).unwrap_or_default();
 
         let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
-        let classes: [(PCWSTR, WNDPROC, WNDCLASS_STYLES); 7] = [
+        let classes: [(PCWSTR, WNDPROC, WNDCLASS_STYLES); 8] = [
             (MAIN_CLASS, Some(main_proc), CS_HREDRAW),
             (OVERLAY_CLASS, Some(overlay_proc), CS_DBLCLKS),
             (TOAST_CLASS, Some(toast_proc), CS_HREDRAW),
@@ -205,6 +212,7 @@ pub fn run(start: Start) -> i32 {
             (RECBAR_CLASS, Some(recbar_proc), WNDCLASS_STYLES(0)),
             (RECBORDER_CLASS, Some(recbar::border_proc), WNDCLASS_STYLES(0)),
             (EDITOR_CLASS, Some(editor_proc), CS_DBLCLKS),
+            (IMGEDIT_CLASS, Some(imgedit_proc), CS_DBLCLKS),
         ];
         for (class, proc_, style) in classes {
             let wc = WNDCLASSEXW {
@@ -290,6 +298,8 @@ pub fn run(start: Start) -> i32 {
             recui: None,
             editors: Vec::new(),
             rec_exports: Vec::new(),
+            img_editors: Vec::new(),
+            img_exports: Vec::new(),
             updater: updater::Channel::new(),
             update_state: UpdateState::Idle,
             available_update: None,
@@ -428,7 +438,9 @@ impl App {
     /// the mode key goes back through the modes, so that counts as taken too.
     fn hotkey_conflict(&self, slot: Slot, h: Hotkey) -> Option<String> {
         let back = |k: Hotkey| (!k.has(MOD_SHIFT)).then(|| k.with_shift_toggled());
-        for other in ALL_SLOTS.into_iter().filter(|o| *o != slot) {
+        // The editor's key is hidden and inactive while the editor is off, so it blocks nothing.
+        let active = |o: &Slot| *o != Slot::Edit || self.cfg.image_editor;
+        for other in ALL_SLOTS.into_iter().filter(|o| *o != slot && active(o)) {
             let Some(o) = self.hotkeys[slot_index(other)] else { continue };
             if o == h {
                 return Some(format!("{} is already the {} shortcut.", h.text(), other.label()));
@@ -512,6 +524,7 @@ impl App {
         overlay::Keys {
             mode_next: self.hotkeys[slot_index(Slot::ModeNext)],
             snip_record: self.hotkeys[slot_index(Slot::SnipRecord)],
+            edit: self.hotkeys[slot_index(Slot::Edit)].filter(|_| self.cfg.image_editor),
             tools: TOOLS.map(|t| self.hotkeys[slot_index(Slot::Tool(t))]),
         }
     }
@@ -564,6 +577,9 @@ impl App {
             s.reset_device(&self.gfx);
         }
         for e in &mut self.editors {
+            e.reset_device(&self.gfx);
+        }
+        for e in &mut self.img_editors {
             e.reset_device(&self.gfx);
         }
         // The recording bar's surface belongs to the old device: rebuild it (and show it again
@@ -861,6 +877,119 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------------ image editor
+
+    fn cursor_work_rect() -> Rect {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+        unsafe {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let r = mi.rcWork;
+                return Rect::new(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
+            }
+        }
+        Rect::xywh(0.0, 0.0, 1920.0, 1040.0)
+    }
+
+    fn begin_image_edit(&mut self, bgra: Vec<u8>, w: u32, h: u32, annots: Vec<Annot>, work: Rect) {
+        if let Some(o) = &mut self.overlay {
+            o.store_ui_state();
+            o.hide(&self.gfx);
+        }
+        let img = ImageBuf::from_pbgra(w, h, bgra);
+        self.open_image_editor(img, annots, work, true, None);
+    }
+
+    fn open_image_editor(&mut self, img: ImageBuf, annots: Vec<Annot>, work: Rect, unsaved_snip: bool, title: Option<&str>) {
+        if self.gfx.is_lost() && !self.recover_gfx() {
+            return;
+        }
+        let ui = UiState::load();
+        match imgedit::create_window(IMGEDIT_CLASS, self.hinst)
+            .and_then(|h| ImageEditor::open(&self.gfx, h, img, annots, work, &ui, unsaved_snip, title))
+        {
+            Ok(ed) => self.img_editors.push(ed),
+            Err(e) => report_error(&format!("Couldn't open the image editor: {e}")),
+        }
+    }
+
+    fn open_clipboard_image(&mut self) {
+        match clipboard::get_image(self.main) {
+            Ok(Some(img)) => {
+                let work = Self::cursor_work_rect();
+                self.open_image_editor(img, Vec::new(), work, false, Some("Clipboard"));
+            }
+            Ok(None) => self.tray.balloon("Clack", "There is no image on the clipboard.", false),
+            Err(e) => self.tray.balloon("Clack", &format!("Couldn't read clipboard image: {e}"), true),
+        }
+    }
+
+    fn open_image_file(&mut self, path: &std::path::Path) {
+        match imageio::decode_file(path) {
+            Ok(img) => {
+                let work = Self::cursor_work_rect();
+                let name = path.file_name().and_then(|s| s.to_str());
+                self.open_image_editor(img, Vec::new(), work, false, name);
+            }
+            Err(e) => self.tray.balloon("Clack", &e, true),
+        }
+    }
+
+    fn close_img_editor(&mut self, hwnd: HWND) {
+        if let Some(i) = self.img_editors.iter().position(|e| e.hwnd() == hwnd) {
+            let mut e = self.img_editors.remove(i);
+            e.destroy();
+            // A large image leaves hundreds of MB of driver upload memory behind otherwise.
+            self.gfx.trim_memory();
+        }
+    }
+
+    fn on_img_editor_action(&mut self, hwnd: HWND, a: ImgEditorAction) {
+        match a {
+            ImgEditorAction::None => {}
+            ImgEditorAction::Discard => self.close_img_editor(hwnd),
+            ImgEditorAction::OpenFile(path) => self.open_image_file(&path),
+            ImgEditorAction::Export { pbgra, w, h, format, copy, anchor, scale } => {
+                self.job_seq += 1;
+                let id = self.job_seq;
+                // Save and Copy both work like a snip (and like the recording editor): the editor
+                // hides at once, closes once the file is written, and comes back if that fails.
+                if let Some(e) = self.img_editors.iter().find(|e| e.hwnd() == hwnd) {
+                    UiState::update(|s| e.store_prefs(s));
+                    e.hide();
+                }
+                self.img_exports.push((id, hwnd));
+                let detail = match format {
+                    ImgFormat::Png => "Encoding PNG…",
+                    ImgFormat::Jpg => "Encoding JPG…",
+                };
+                if let Some(t) = &mut self.toast {
+                    t.show_working(&self.gfx, id, if copy { "Saving & copying…" } else { "Saving…" }, detail, anchor, scale);
+                }
+                let content = match format {
+                    ImgFormat::Png => export::Content::Image(pbgra),
+                    ImgFormat::Jpg => export::Content::ImageJpg(pbgra),
+                };
+                export::spawn(
+                    export::Job {
+                        id,
+                        content,
+                        w,
+                        h,
+                        dir: self.cfg.save_dir(),
+                        pattern: self.cfg.file_name.clone(),
+                        copy,
+                        copy_image: self.cfg.copy_image_data,
+                    },
+                    self.main,
+                );
+            }
+        }
+    }
+
     fn on_editor_action(&mut self, hwnd: HWND, a: EditorAction) {
         match a {
             EditorAction::None => {}
@@ -1010,6 +1139,7 @@ impl App {
                 self.disarm();
             }
             Action::Record { region, monitor, work, scale, fps } => self.begin_recording(region, monitor, work, scale, fps),
+            Action::Edit { bgra, w, h, annots, work } => self.begin_image_edit(bgra, w, h, annots, work),
             Action::Switch { record } => self.switch_overlay(record),
             Action::Export { bgra, w, h, copy, anchor, scale } => {
                 self.job_seq += 1;
@@ -1041,6 +1171,14 @@ impl App {
             if out.result.is_ok() {
                 self.close_editor(hwnd); // done with this recording
             } else if let Some(e) = self.editors.iter_mut().find(|e| e.hwnd() == hwnd) {
+                e.show_again(); // nothing lost: try again or pick another folder
+            }
+        }
+        let img_ed = self.img_exports.iter().position(|(id, _)| *id == out.id).map(|i| self.img_exports.remove(i));
+        if let Some((_, hwnd)) = img_ed {
+            if out.result.is_ok() {
+                self.close_img_editor(hwnd);
+            } else if let Some(e) = self.img_editors.iter().find(|e| e.hwnd() == hwnd) {
                 e.show_again(); // nothing lost: try again or pick another folder
             }
         }
@@ -1174,6 +1312,19 @@ impl App {
                     Field::Magnifier => {
                         self.cfg.magnifier = v;
                         save_value("magnifier", b);
+                    }
+                    Field::ImageEditor => {
+                        self.cfg.image_editor = v;
+                        save_value("image_editor", b);
+                        // While the editor was off, its key may have gone to another overlay
+                        // key; turning it on never takes it back (as with keys added later).
+                        if let Some(h) = self.hotkeys[slot_index(Slot::Edit)].filter(|_| v) {
+                            if self.hotkey_conflict(Slot::Edit, h).is_some() {
+                                let _ = self.set_hotkey(Slot::Edit, None);
+                                self.sync_settings();
+                            }
+                        }
+                        self.sync_overlay_keys();
                     }
 
                     Field::Autostart => {
@@ -1318,6 +1469,7 @@ impl App {
             tray::ID_SCREEN => self.capture_screen(),
             tray::ID_RECORD if self.recording.is_some() => self.finish_recording(),
             tray::ID_RECORD => self.start_record(),
+            tray::ID_EDIT_CLIPBOARD => self.open_clipboard_image(),
             tray::ID_OPEN_FOLDER => tray::open_folder(&self.cfg.save_dir()),
             tray::ID_OPEN_RECORDINGS => tray::open_folder(&self.cfg.recordings_dir()),
             tray::ID_UPDATE | tray::ID_SETTINGS => self.open_settings(),
@@ -1329,6 +1481,9 @@ impl App {
     fn quit(&mut self) {
         self.discard_recording();
         for mut e in self.editors.drain(..) {
+            e.destroy();
+        }
+        for mut e in self.img_editors.drain(..) {
             e.destroy();
         }
         if let Some(r) = self.recorder.take() {
@@ -1447,12 +1602,18 @@ fn tray_menu(hwnd: HWND, wp: WPARAM) {
         record_hotkey: app.cfg.record_hotkey.clone(),
         record_start_hotkey: app.cfg.record_start_hotkey.clone(),
         recording: app.recording.is_some(),
+        image_editor: app.cfg.image_editor,
         update_version: app.available_update.as_ref().map(|a| a.version.clone()),
     });
     let Some(info) = info else { return };
     let at = POINT { x: loword(wp.0 as isize), y: crate::util::hiword(wp.0 as isize) };
     let cmd = tray::show_menu(hwnd, at, &info);
-    if cmd != 0 {
+    if cmd == tray::ID_OPEN_IMAGE {
+        let dir = with_app(|app| app.cfg.save_dir()).unwrap_or_default();
+        if let Some(path) = tray::pick_image(hwnd, &dir) {
+            with_app(|app| app.open_image_file(&path));
+        }
+    } else if cmd != 0 {
         with_app(|app| app.menu_command(cmd));
     }
 }
@@ -1522,6 +1683,19 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         let ed = app.editors.iter_mut().find(|e| e.hwnd() == hwnd)?;
         let (res, action) = ed.handle(&app.gfx, msg, wp, lp);
         app.on_editor_action(hwnd, action);
+        res
+    });
+    match r {
+        Some(Some(r)) => r,
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe extern "system" fn imgedit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let r = with_app(|app| {
+        let ed = app.img_editors.iter_mut().find(|e| e.hwnd() == hwnd)?;
+        let (res, action) = ed.handle(&app.gfx, msg, wp, lp);
+        app.on_img_editor_action(hwnd, action);
         res
     });
     match r {

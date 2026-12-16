@@ -68,6 +68,7 @@ fn default_keys() -> crate::overlay::Keys {
     crate::overlay::Keys {
         mode_next: Slot::ModeNext.default_hotkey(),
         snip_record: Slot::SnipRecord.default_hotkey(),
+        edit: Slot::Edit.default_hotkey(),
         tools: crate::annot::TOOLS.map(|t| Slot::Tool(t).default_hotkey()),
     }
 }
@@ -322,7 +323,7 @@ fn scenes(out: &Path, rep: &mut String) -> Result<(), String> {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
         // Default tool letters, except the pen moved to Q.
         let tools = crate::annot::TOOLS.map(|t| crate::hotkey::parse(&if t == Tool::Pen { 'Q' } else { t.key() }.to_string()).ok());
-        ov.set_keys(Keys { mode_next: crate::hotkey::parse("Tab").ok(), snip_record: crate::hotkey::parse("M").ok(), tools });
+        ov.set_keys(Keys { mode_next: crate::hotkey::parse("Tab").ok(), snip_record: crate::hotkey::parse("M").ok(), edit: None, tools });
         ov.dev_msg(&g, WM_KEYDOWN, VK_TAB.0 as usize, probe.x, probe.y);
         if ov.dev_current_mode() != Mode::Window {
             return Err(format!("Tab moved to {:?}, not Window", ov.dev_current_mode()));
@@ -2205,4 +2206,1153 @@ fn export_bench_run(out: &Path, rep: &mut String, mp4: bool) -> Result<(), Strin
         }
     }
     Ok(())
+}
+
+/// Offscreen visual + functional + 4K performance harness for the Image Editor (`--dev-imgedit`).
+pub fn imgedit_harness(out: &Path) -> i32 {
+    let mut rep = String::new();
+    let code = match imgedit_scenes(out, &mut rep) {
+        Ok(()) => 0,
+        Err(e) => {
+            let _ = writeln!(rep, "FAILED: {e}");
+            1
+        }
+    };
+    let _ = std::fs::create_dir_all(out);
+    let _ = std::fs::write(out.join("report.txt"), &rep);
+    code
+}
+
+fn synth_test_card(w: u32, h: u32) -> crate::imageio::ImageBuf {
+    // Rich asymmetric test card (gradient + left-side accent shapes + checkerboard + corner markers)
+    // so mirroring, rotation, cropping and transparency are immediately obvious visually.
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let o = ((y * w + x) * 4) as usize;
+            let fx = x as f32 / w as f32;
+            let fy = y as f32 / h as f32;
+            let mut r = (36.0 + 180.0 * (1.0 - fx)) as u8;
+            let mut g = (48.0 + 150.0 * fy) as u8;
+            let mut b = (72.0 + 160.0 * fx) as u8;
+            // Left half: bold geometric circles & bars so L->R mirroring is unmistakable
+            let cx = w as f32 * 0.25;
+            let cy = h as f32 * 0.45;
+            let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+            if d < h as f32 * 0.18 {
+                (r, g, b) = (245, 195, 45);
+            } else if d < h as f32 * 0.23 {
+                (r, g, b) = (255, 90, 70);
+            }
+            if x > w / 12 && x < w / 3 && y > h * 3 / 4 && y < h * 7 / 8 {
+                (r, g, b) = (60, 220, 150);
+            }
+            // Right half: diagonal stripes so original right side is distinct from left
+            if x > w / 2 && ((x + y) / 16) % 2 == 0 {
+                r = r.saturating_sub(25);
+                g = g.saturating_sub(25);
+                b = b.saturating_add(30);
+            }
+            px[o] = b;
+            px[o + 1] = g;
+            px[o + 2] = r;
+            px[o + 3] = 255;
+        }
+    }
+    crate::imageio::ImageBuf::from_pbgra(w, h, px)
+}
+
+fn imgedit_scenes(out: &Path, rep: &mut String) -> Result<(), String> {
+    use crate::imageio::{MirrorAxis, MirrorDir, MirrorMode};
+    use crate::imgedit::model::BgFill;
+    use crate::imgedit::ImageEditor;
+    use crate::util::Color;
+
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let g = Gfx::new().map_err(|e| e.to_string())?;
+    let card = synth_test_card(800, 500);
+    let annots = vec![
+        Annot::new(Shape::Arrow(Pt::new(80.0, 90.0), Pt::new(190.0, 195.0)), theme::palette(0), 4.0),
+        Annot::new(Shape::Text { pos: Pt::new(72.0, 52.0), text: "Left side".into(), size: 22.0 }, Color::hex(0xFFFFFF), 2.0),
+        Annot::new(Shape::Counter { center: Pt::new(160.0, 395.0), n: 1, r: 16.0 }, theme::palette(3), 2.0),
+    ];
+
+    // 1. Dark theme with live annotations
+    let mut ed = ImageEditor::dev_new(&g, card.clone(), annots.clone(), 1120, 740, true).map_err(|e| e.to_string())?;
+    let (px, w, h) = ed.dev_frame(&g).map_err(|e| e.to_string())?;
+    save_png(&out.join("1-dark-annots.png"), &px, w, h)?;
+
+    // 2. Mirror mode (Vertical Replace L->R at 50%)
+    ed.dev_enter_mirror(&g, MirrorAxis::Vertical, 400, MirrorDir::Forward, MirrorMode::Replace);
+    let (px, w, h) = ed.dev_frame(&g).map_err(|e| e.to_string())?;
+    save_png(&out.join("2-mirror-replace.png"), &px, w, h)?;
+
+    // 3. Mirror mode (Horizontal Extend T->B at 200px -> 800x400)
+    ed.dev_enter_mirror(&g, MirrorAxis::Horizontal, 200, MirrorDir::Forward, MirrorMode::Extend);
+    let (px, w, h) = ed.dev_frame(&g).map_err(|e| e.to_string())?;
+    save_png(&out.join("3-mirror-extend.png"), &px, w, h)?;
+    ed.dev_apply_mode(&g);
+    if (ed.model.w(), ed.model.h()) != (800, 400) {
+        return Err(format!("mirror extend size mismatch: {}x{}", ed.model.w(), ed.model.h()));
+    }
+    let _ = writeln!(rep, "mirror extend applied: {}x{}", ed.model.w(), ed.model.h());
+
+    // 4. Undo restores 800x500 + live annotations
+    if !ed.model.undo() || (ed.model.w(), ed.model.h()) != (800, 500) || ed.model.annots.len() != 3 {
+        return Err("undo after mirror extend did not restore size + live annotations".into());
+    }
+
+    // 4b. Extend drag: the kept side stays put on screen, so the axis follows the pointer.
+    ed.dev_enter_mirror(&g, MirrorAxis::Vertical, 400, MirrorDir::Forward, MirrorMode::Extend);
+    let ax0 = ed.dev_mirror_axis_x(&g).ok_or("no mirror axis")?;
+    ed.dev_drag_mirror_to(300);
+    let ax1 = ed.dev_mirror_axis_x(&g).ok_or("no mirror axis")?;
+    let want = -100.0 * ed.model.camera.zoom;
+    if ((ax1 - ax0) - want).abs() > 1.5 {
+        return Err(format!("extend drag: axis moved {:.1} px, pointer moved {want:.1} px", ax1 - ax0));
+    }
+    let _ = writeln!(rep, "mirror extend drag: axis follows pointer ({:.1} px for {want:.1} px)", ax1 - ax0);
+
+    // 4c. Leaving a mode by picking another tool applies it; one undo takes it back.
+    ed.dev_pick_select(&g);
+    if (ed.model.w(), ed.model.h()) != (600, 500) || ed.model.mirror.is_some() {
+        return Err(format!("picking Select did not apply the mirror: {}x{}", ed.model.w(), ed.model.h()));
+    }
+    ed.dev_undo(&g);
+    if (ed.model.w(), ed.model.h()) != (800, 500) || ed.model.annots.len() != 3 {
+        return Err("undo after commit-on-leave did not restore size + live annotations".into());
+    }
+    let _ = writeln!(rep, "commit on leave: mirror applied by tool switch, undone in one step");
+
+    // 4d. The crop bar keeps its layout when straightening starts, so nothing moves under the
+    // pointer mid-drag (the fill choice used to appear and re-centre the bar).
+    ed.dev_enter_crop(&g, Rect::new(0.0, 0.0, 800.0, 500.0), 0.0, BgFill::Transparent);
+    let flat = ed.dev_rect(&g, "slider");
+    ed.dev_enter_crop(&g, Rect::new(0.0, 0.0, 800.0, 500.0), 0.4, BgFill::Transparent);
+    let tilted = ed.dev_rect(&g, "slider");
+    if flat.is_none() || flat != tilted {
+        return Err(format!("straighten slider moved when the angle left 0°: {flat:?} -> {tilted:?}"));
+    }
+    let _ = writeln!(rep, "crop bar: slider stays put when straightening starts");
+
+    // 5. Crop + Straighten (12°) + Outward transparent expand
+    ed.dev_enter_crop(&g, Rect::new(-40.0, -30.0, 840.0, 530.0), 12.0, BgFill::Transparent);
+    let (px, w, h) = ed.dev_frame(&g).map_err(|e| e.to_string())?;
+    save_png(&out.join("4-crop-straighten.png"), &px, w, h)?;
+    ed.dev_apply_mode(&g);
+    let baked = ed.dev_bake(&g).map_err(|e| e.to_string())?;
+    if (baked.w, baked.h) != (880, 560) {
+        return Err(format!("outward crop+straighten size mismatch: {}x{}", baked.w, baked.h));
+    }
+    // Corner must be transparent (alpha == 0)
+    if baked.pixels[3] != 0 {
+        return Err(format!("expected transparent corner after outward crop, got alpha={}", baked.pixels[3]));
+    }
+    // Verify auto-RGBA PNG and white-composite JPG export
+    let png_bytes = crate::pngfast::encode_rgba_auto(&baked.pixels, baked.w, baked.h, &|_| {});
+    let dec_png = crate::imageio::decode_bytes(&png_bytes)?;
+    if dec_png.pixels[3] != 0 {
+        return Err("PNG alpha round-trip lost corner transparency".into());
+    }
+    let jpg_bytes = crate::imageio::encode_jpg(&baked.pixels, baked.w, baked.h, [255, 255, 255])?;
+    let dec_jpg = crate::imageio::decode_bytes(&jpg_bytes)?;
+    let (jr, jg, jb, ja) = dec_jpg.pixel_straight(0, 0);
+    if ja != 255 || jr < 245 || jg < 245 || jb < 245 {
+        return Err(format!("JPG transparent corner should be white, got ({jr},{jg},{jb},{ja})"));
+    }
+    let _ = writeln!(rep, "crop+straighten+export OK: png {} KB (alpha preserved), jpg {} KB (white fill)", png_bytes.len() / 1024, jpg_bytes.len() / 1024);
+
+    // 6. Region marquee: duplicate left half, flip H, slide onto right half
+    let mut ed2 = ImageEditor::dev_new(&g, card.clone(), annots.clone(), 1120, 740, true).map_err(|e| e.to_string())?;
+    ed2.dev_enter_region_patch(&g, Rect::xywh(0.0, 0.0, 400.0, 500.0));
+    let (px, w, h) = ed2.dev_frame(&g).map_err(|e| e.to_string())?;
+    save_png(&out.join("5-region-patch.png"), &px, w, h)?;
+    ed2.dev_apply_mode(&g);
+    if ed2.model.annots.len() != 3 {
+        return Err(format!("region stamp flattened annotations: {} left live", ed2.model.annots.len()));
+    }
+    let _ = writeln!(rep, "region duplicate + stamp: annotations stay live");
+
+    // 7. Light theme + Resize popover
+    let mut ed_light = ImageEditor::dev_new(&g, card.clone(), annots, 1120, 740, false).map_err(|e| e.to_string())?;
+    ed_light.dev_rotate_cw(&g);
+    ed_light.dev_flip_h(&g);
+    ed_light.dev_open_resize();
+    let (px, w, h) = ed_light.dev_frame(&g).map_err(|e| e.to_string())?;
+    save_png(&out.join("6-light-resize.png"), &px, w, h)?;
+    ed_light.dev_resize(&g, 250, 400).map_err(|e| e.to_string())?;
+    if (ed_light.model.w(), ed_light.model.h()) != (250, 400) {
+        return Err("GPU resize failed".into());
+    }
+
+    // 8. 4K (3840x2160) live GPU Mirror drag benchmark (30 frames)
+    let img4k = synth_test_card(3840, 2160);
+    let mut ed4k = ImageEditor::dev_new(&g, img4k, Vec::new(), 1440, 900, true).map_err(|e| e.to_string())?;
+    ed4k.dev_enter_mirror(&g, MirrorAxis::Vertical, 1920, MirrorDir::Forward, MirrorMode::Replace);
+    // Warm up GPU texture + pipeline
+    let _ = ed4k.dev_frame(&g).map_err(|e| e.to_string())?;
+    let mut times = Vec::with_capacity(30);
+    for i in 0..30 {
+        ed4k.dev_set_mirror_pos(1200 + i * 48);
+        let t0 = Instant::now();
+        let _ = ed4k.dev_frame(&g).map_err(|e| e.to_string())?;
+        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    let median = times[times.len() / 2];
+    let p95 = times[(times.len() * 95) / 100];
+    let _ = writeln!(rep, "4K (3840x2160) offscreen Mirror drag + readback (30 frames): median {median:.2} ms, p95 {p95:.2} ms");
+    Ok(())
+}
+
+/// `--dev-imgedit-live <dir>`: dogfoods the real image editor window on every monitor. Input
+/// is posted from a second thread at a 250 Hz pointer rate (the real mouse is not touched) and
+/// goes through the same message loop and `WM_PAINT` path as in the app: hover, Mirror
+/// (Replace, Extend), Crop with straighten, Region lift and move, wheel zoom, pan, drawing,
+/// undo / redo, rotate and flip, the other theme, a move to the next monitor, Save. Then a
+/// 6000×4000 image on the primary monitor. Writes input → `Present` latency, present intervals
+/// against each monitor's refresh, draw / `Present` / handler times and memory to
+/// `<dir>\imgedit-live.txt`, and a screenshot of each state.
+/// **Shows windows and takes focus for about two minutes: ask the owner first.**
+pub fn imgedit_live(out: &Path) -> i32 {
+    imglive::run(out)
+}
+
+mod imglive {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::fmt::Write as _;
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows::Win32::Graphics::Gdi::{
+        ClientToScreen, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFO, MONITORINFOEXW,
+        MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    use super::{pct, save_png, synth_test_card};
+    use crate::annot::{Annot, Shape};
+    use crate::capture::{Capture, Duplicator, Monitor};
+    use crate::config::UiState;
+    use crate::gfx::Gfx;
+    use crate::imageio::ImageBuf;
+    use crate::imgedit::{self, ImageEditor, ImgEditorAction};
+    use crate::theme;
+    use crate::util::{Color, Pt, Rect};
+
+    /// Marks the harness's own posted input in `wParam` (bit 40; the editor reads the low 32).
+    const SYNTH: usize = 1 << 40;
+    /// Pointer report interval: 250 Hz, between an office mouse and a gaming one.
+    const STEP: f64 = 4.0;
+    const MK_L: usize = 0x0001;
+    const MK_M: usize = 0x0010;
+
+    thread_local! {
+        /// The editor under test, so its window procedure can forward to it (as the app does).
+        static LIVE: RefCell<Option<(Rc<Gfx>, ImageEditor)>> = const { RefCell::new(None) };
+        /// What the editor asked the app to do (export, close, …).
+        static ACTIONS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static TRIM_MS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    }
+
+    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        let r = LIVE.with(|c| {
+            let mut b = c.try_borrow_mut().ok()?;
+            let (g, e) = b.as_mut()?;
+            if e.hwnd() != hwnd {
+                return None;
+            }
+            let (res, action) = e.handle(g, msg, wp, lp);
+            let what = match action {
+                ImgEditorAction::None => None,
+                ImgEditorAction::Discard => Some("discard".to_string()),
+                ImgEditorAction::OpenFile(p) => Some(format!("open {}", p.display())),
+                ImgEditorAction::Export { w, h, copy, .. } => Some(format!("export {w}x{h}{}", if copy { " + copy" } else { "" })),
+            };
+            if let Some(w) = what {
+                ACTIONS.with(|a| a.borrow_mut().push(w));
+            }
+            res
+        });
+        match r {
+            Some(r) => r,
+            None => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+
+    fn with<R>(f: impl FnOnce(&Gfx, &mut ImageEditor) -> R) -> Option<R> {
+        LIVE.with(|c| c.borrow_mut().as_mut().map(|(g, e)| f(g, e)))
+    }
+
+    fn rect(what: &str) -> Result<Rect, String> {
+        with(|g, e| e.dev_rect(g, what)).flatten().ok_or_else(|| format!("{what}: not on screen ({})", state()))
+    }
+
+    fn state() -> String {
+        with(|_, e| e.dev_state()).unwrap_or_default()
+    }
+
+    /// Closes the editor the way the app does (`App::close_img_editor`).
+    fn close() {
+        if let Some((g, mut e)) = LIVE.with(|c| c.borrow_mut().take()) {
+            e.destroy();
+            let t = Instant::now();
+            g.trim_memory();
+            TRIM_MS.with(|c| c.set(ms(t)));
+        }
+    }
+
+    fn trim_ms() -> f64 {
+        TRIM_MS.with(|c| c.get())
+    }
+
+    fn ms(t: Instant) -> f64 {
+        t.elapsed().as_secs_f64() * 1000.0
+    }
+
+    fn ease(t: f32) -> f32 {
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    fn mem() -> String {
+        use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+        unsafe {
+            let _ = K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, c.cb);
+        }
+        format!("private {:.0} MB, working set {:.0} MB", c.PrivateUsage as f64 / 1048576.0, c.WorkingSetSize as f64 / 1048576.0)
+    }
+
+    /// Refresh period of the monitor the window is on.
+    fn period_ms(hwnd: HWND) -> f64 {
+        unsafe {
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFOEXW::default();
+            mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            let _ = GetMonitorInfoW(mon, &mut mi as *mut _ as *mut MONITORINFO);
+            let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+            let hz = if EnumDisplaySettingsW(PCWSTR(mi.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() {
+                dm.dmDisplayFrequency.max(1)
+            } else {
+                60
+            };
+            1000.0 / hz as f64
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Ev {
+        at: f64,
+        msg: u32,
+        wp: usize,
+        p: Pt,
+    }
+
+    /// A timed input sequence in client pixels.
+    #[derive(Default)]
+    struct Script {
+        evs: Vec<Ev>,
+        t: f64,
+    }
+
+    impl Script {
+        fn push(&mut self, msg: u32, wp: usize, p: Pt) -> &mut Self {
+            self.evs.push(Ev { at: self.t, msg, wp, p });
+            self
+        }
+
+        fn wait(&mut self, ms: f64) -> &mut Self {
+            self.t += ms;
+            self
+        }
+
+        fn move_to(&mut self, p: Pt) -> &mut Self {
+            self.push(WM_MOUSEMOVE, 0, p)
+        }
+
+        /// The pointer follows `path` (t from 0 to 1) over `ms`, holding the buttons in `wp`.
+        fn glide(&mut self, ms: f64, wp: usize, path: impl Fn(f32) -> Pt) -> &mut Self {
+            let n = (ms / STEP).ceil().max(1.0) as usize;
+            for k in 1..=n {
+                self.t += STEP;
+                self.push(WM_MOUSEMOVE, wp, path(k as f32 / n as f32));
+            }
+            self
+        }
+
+        fn click(&mut self, p: Pt) -> &mut Self {
+            self.move_to(p).wait(40.0).push(WM_LBUTTONDOWN, MK_L, p).wait(70.0).push(WM_LBUTTONUP, 0, p).wait(60.0)
+        }
+
+        fn drag(&mut self, ms: f64, path: impl Fn(f32) -> Pt) -> &mut Self {
+            let a = path(0.0);
+            self.move_to(a).wait(40.0).push(WM_LBUTTONDOWN, MK_L, a).wait(30.0);
+            self.glide(ms, MK_L, &path);
+            self.wait(30.0).push(WM_LBUTTONUP, 0, path(1.0)).wait(40.0)
+        }
+
+        fn middle_drag(&mut self, ms: f64, path: impl Fn(f32) -> Pt) -> &mut Self {
+            let a = path(0.0);
+            self.move_to(a).wait(40.0).push(WM_MBUTTONDOWN, MK_M, a).wait(30.0);
+            self.glide(ms, MK_M, &path);
+            self.wait(30.0).push(WM_MBUTTONUP, 0, path(1.0)).wait(40.0)
+        }
+
+        fn wheel(&mut self, p: Pt, delta: i16, n: usize, gap: f64) -> &mut Self {
+            for _ in 0..n {
+                self.push(WM_MOUSEWHEEL, (delta as u16 as usize) << 16, p).wait(gap);
+            }
+            self
+        }
+    }
+
+    #[derive(Default)]
+    struct Stats {
+        inputs: usize,
+        presents: usize,
+        /// Frames that input was waiting for (a present had new input, or a refresh was missed).
+        due: usize,
+        missed: usize,
+        noop: usize,
+        stray: usize,
+        intervals: Vec<f64>,
+        draw: Vec<f64>,
+        present: Vec<f64>,
+        latency: Vec<f64>,
+        handler: Vec<f64>,
+        ms: f64,
+    }
+
+    fn is_input(m: u32) -> bool {
+        matches!(
+            m,
+            WM_MOUSEMOVE
+                | WM_LBUTTONDOWN
+                | WM_LBUTTONUP
+                | WM_LBUTTONDBLCLK
+                | WM_MBUTTONDOWN
+                | WM_MBUTTONUP
+                | WM_RBUTTONDOWN
+                | WM_RBUTTONUP
+                | WM_MOUSEWHEEL
+                | WM_KEYDOWN
+                | WM_KEYUP
+                | WM_SYSKEYDOWN
+                | WM_SYSKEYUP
+                | WM_CHAR
+        )
+    }
+
+    fn lparam(hwnd: HWND, msg: u32, p: Pt) -> isize {
+        let (mut x, mut y) = (p.x.round() as i32, p.y.round() as i32);
+        if msg == WM_MOUSEWHEEL {
+            let mut pt = POINT { x, y };
+            unsafe {
+                let _ = ClientToScreen(hwnd, &mut pt);
+            }
+            (x, y) = (pt.x, pt.y);
+        }
+        (((y as u16 as u32) << 16) | x as u16 as u32) as i32 as isize
+    }
+
+    /// Plays `sc` from a second thread while this one runs the app's message loop, then keeps
+    /// pumping for `settle` ms after the last event.
+    fn phase(hwnd: HWND, sc: &Script, settle: f64, period: f64) -> Stats {
+        let posted: Mutex<VecDeque<Instant>> = Mutex::new(VecDeque::new());
+        let done = AtomicBool::new(false);
+        let mut st = Stats::default();
+        let t0 = Instant::now();
+        let h = hwnd.0 as usize;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let hwnd = HWND(h as *mut _);
+                for e in &sc.evs {
+                    loop {
+                        let now = t0.elapsed().as_secs_f64() * 1000.0;
+                        if now >= e.at {
+                            break;
+                        }
+                        if e.at - now > 2.5 {
+                            std::thread::sleep(Duration::from_millis(1));
+                        } else {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    let lp = lparam(hwnd, e.msg, e.p);
+                    if let Ok(mut q) = posted.lock() {
+                        q.push_back(Instant::now());
+                        unsafe {
+                            let _ = PostMessageW(Some(hwnd), e.msg, WPARAM(e.wp | SYNTH), LPARAM(lp));
+                        }
+                    }
+                }
+                // Waits at the end of the script (a pointer resting) are part of it too.
+                while t0.elapsed().as_secs_f64() * 1000.0 < sc.t {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                done.store(true, Ordering::Release);
+            });
+            let mut pending: Vec<Instant> = Vec::new();
+            let mut last: Option<Instant> = None;
+            let mut quiet: Option<Instant> = None;
+            loop {
+                if done.load(Ordering::Acquire) && ms(*quiet.get_or_insert_with(Instant::now)) >= settle {
+                    break;
+                }
+                let mut msg = MSG::default();
+                if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe {
+                        let _ = MsgWaitForMultipleObjects(None, false, 1, QS_ALLINPUT);
+                    }
+                    continue;
+                }
+                // The real pointer is elsewhere; a user's pointer would be over the window.
+                if msg.hwnd == hwnd && msg.message == WM_MOUSELEAVE {
+                    continue;
+                }
+                let ours = msg.hwnd == hwnd && is_input(msg.message);
+                let synth = ours && msg.wParam.0 & SYNTH != 0;
+                if ours && !synth {
+                    st.stray += 1;
+                }
+                if synth {
+                    msg.wParam.0 &= !SYNTH;
+                }
+                let t = Instant::now();
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if synth {
+                    st.handler.push(ms(t));
+                    st.inputs += 1;
+                    // A key release shows nothing new; it would wait for the next key's frame.
+                    if let Some(at) = posted.lock().ok().and_then(|mut q| q.pop_front()) {
+                        if !matches!(msg.message, WM_KEYUP | WM_SYSKEYUP) {
+                            pending.push(at);
+                        }
+                    }
+                }
+                if msg.message != WM_PAINT || msg.hwnd != hwnd {
+                    continue;
+                }
+                let (shown, d, p) = with(|_, e| e.timing).unwrap_or_default();
+                if !shown {
+                    st.noop += pending.len();
+                    pending.clear();
+                    continue;
+                }
+                let now = Instant::now();
+                st.presents += 1;
+                st.draw.push(d);
+                st.present.push(p);
+                if let Some(oldest) = pending.iter().min().copied() {
+                    st.due += 1;
+                    if let Some(l) = last {
+                        let gap = (now - l).as_secs_f64() * 1000.0;
+                        // Input was waiting before a refresh that got no frame.
+                        if gap > 1.5 * period && oldest < l + Duration::from_secs_f64(period * 0.5 / 1000.0) {
+                            let n = (gap / period).round() as usize - 1;
+                            st.missed += n;
+                            st.due += n;
+                        }
+                    }
+                }
+                if let Some(l) = last {
+                    st.intervals.push((now - l).as_secs_f64() * 1000.0);
+                }
+                last = Some(now);
+                for at in pending.drain(..) {
+                    st.latency.push((now - at).as_secs_f64() * 1000.0);
+                }
+            }
+        });
+        st.ms = ms(t0);
+        st
+    }
+
+    struct Ctx {
+        g: Rc<Gfx>,
+        dup: Duplicator,
+        class: PCWSTR,
+        hinst: HINSTANCE,
+        out: PathBuf,
+        rep: String,
+        bad: usize,
+        origin: (f32, f32),
+        hwnd: HWND,
+        period: f64,
+        tag: String,
+        shots: usize,
+    }
+
+    impl Ctx {
+        fn open(&mut self, img: ImageBuf, annots: Vec<Annot>, work: Rect) -> Result<f64, String> {
+            ACTIONS.with(|a| a.borrow_mut().clear());
+            let t = Instant::now();
+            let hwnd = imgedit::create_window(self.class, self.hinst).map_err(|e| e.to_string())?;
+            let ed = ImageEditor::open(&self.g, hwnd, img, annots, work, &UiState::default(), true, None).map_err(|e| e.to_string())?;
+            let took = ms(t);
+            LIVE.with(|c| *c.borrow_mut() = Some((self.g.clone(), ed)));
+            self.hwnd = hwnd;
+            self.period = period_ms(hwnd);
+            self.shots = 0;
+            Ok(took)
+        }
+
+        /// Runs a phase and reports it. `motion`: the pointer moves the whole time, so every
+        /// refresh should get a frame.
+        fn run(&mut self, name: &str, sc: &Script, motion: bool) {
+            let mut st = phase(self.hwnd, sc, 120.0, self.period);
+            let mut s = format!("  {name}: {} inputs, {} frames in {:.0} ms", st.inputs, st.presents, st.ms);
+            if motion {
+                let _ = write!(
+                    s,
+                    "; interval p50 {:.1} / p95 {:.1} / max {:.1} (refresh {:.1}); missed {} of {} frames",
+                    pct(&mut st.intervals, 0.5),
+                    pct(&mut st.intervals, 0.95),
+                    pct(&mut st.intervals, 1.0),
+                    self.period,
+                    st.missed,
+                    st.due
+                );
+            }
+            let _ = write!(
+                s,
+                "\n      input→Present p50 {:.1} / p95 {:.1} / max {:.1}; draw p50 {:.1} / p95 {:.1} / max {:.1}; Present p50 {:.1} / p95 {:.1}; handler p95 {:.2} / max {:.1} ms",
+                pct(&mut st.latency, 0.5),
+                pct(&mut st.latency, 0.95),
+                pct(&mut st.latency, 1.0),
+                pct(&mut st.draw, 0.5),
+                pct(&mut st.draw, 0.95),
+                pct(&mut st.draw, 1.0),
+                pct(&mut st.present, 0.5),
+                pct(&mut st.present, 0.95),
+                pct(&mut st.handler, 0.95),
+                pct(&mut st.handler, 1.0),
+            );
+            if st.noop > 0 {
+                let _ = write!(s, "; {} inputs changed nothing on screen", st.noop);
+            }
+            if st.stray > 0 {
+                let _ = write!(s, "; {} REAL input messages arrived (someone used the mouse or keyboard)", st.stray);
+            }
+            let _ = writeln!(self.rep, "{s}");
+        }
+
+        fn settle(&mut self, ms: f64) {
+            let _ = phase(self.hwnd, &Script::default(), ms, self.period);
+        }
+
+        fn expect(&mut self, what: &str, ok: bool) {
+            if !ok {
+                self.bad += 1;
+                let _ = writeln!(self.rep, "  UNEXPECTED: {what} (state: {})", state());
+            }
+        }
+
+        /// Screenshot of the window as composed on screen (backdrop included). Skipped when
+        /// another window covers part of it: the shot must never hold anything else.
+        fn snap(&mut self, name: &str) {
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            self.settle(150.0);
+            self.shots += 1;
+            let file = format!("{}-{:02}-{name}.png", self.tag, self.shots);
+            let r = (|| -> Result<(), String> {
+                let mut r = RECT::default();
+                unsafe {
+                    DwmGetWindowAttribute(self.hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32)
+                        .map_err(|e| e.to_string())?;
+                }
+                let covered = (0..5).any(|i| {
+                    (0..5).any(|j| {
+                        let x = r.left + 6 + (r.right - r.left - 12) * i / 4;
+                        let y = r.top + 6 + (r.bottom - r.top - 12) * j / 4;
+                        unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) != self.hwnd }
+                    })
+                });
+                if covered {
+                    return Err("skipped: another window or a screen edge covers part of the editor".into());
+                }
+                let c = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
+                let shot = crate::capture::grab_monitor(&self.g, &mut self.dup, c).map_err(|e| e.to_string())?;
+                let (mx, my) = (shot.rect.x0 as i32, shot.rect.y0 as i32);
+                let cl = |v: i32, hi: u32| v.clamp(0, hi as i32) as usize;
+                let (x0, y0, x1, y1) = (cl(r.left - mx, shot.w), cl(r.top - my, shot.h), cl(r.right - mx, shot.w), cl(r.bottom - my, shot.h));
+                let (w, h) = (x1 - x0, y1 - y0);
+                if w == 0 || h == 0 {
+                    return Err("window is off its monitor".into());
+                }
+                let mut px = vec![0u8; w * h * 4];
+                for y in 0..h {
+                    let s = ((y0 + y) * shot.w as usize + x0) * 4;
+                    px[y * w * 4..(y + 1) * w * 4].copy_from_slice(&shot.bgra[s..s + w * 4]);
+                }
+                for p in px.as_chunks_mut::<4>().0 {
+                    p[3] = 255;
+                }
+                save_png(&self.out.join(&file), &px, w as u32, h as u32)
+            })();
+            if let Err(e) = r {
+                let _ = writeln!(self.rep, "  (screenshot {file} failed: {e})");
+            }
+        }
+
+        fn click(&mut self, name: &str, what: &str) -> Result<(), String> {
+            let p = rect(what)?.center();
+            let mut sc = Script::default();
+            sc.click(p);
+            self.run(name, &sc, false);
+            Ok(())
+        }
+
+        /// Everything a user does with a typical snip, on one monitor.
+        fn snip(&mut self, mi: usize, m: &Monitor, next: Option<(usize, &Monitor)>) -> Result<(), String> {
+            let (ox, oy) = self.origin;
+            let annots = vec![
+                Annot::new(Shape::Arrow(Pt::new(120.0, 140.0), Pt::new(330.0, 330.0)), theme::palette(0), 4.0),
+                Annot::new(Shape::Text { pos: Pt::new(100.0, 70.0), text: "Left side".into(), size: 28.0 }, Color::hex(0xFFFFFF), 2.0),
+                Annot::new(Shape::Counter { center: Pt::new(300.0, 790.0), n: 1, r: 16.0 }, theme::palette(3), 2.0),
+                Annot::new(Shape::Rect(Pt::new(1000.0, 520.0), Pt::new(1420.0, 860.0)), theme::palette(1), 4.0),
+            ];
+            let open_ms = self.open(synth_test_card(1600, 1000), annots, m.work.offset(ox, oy))?;
+            let _ = writeln!(
+                self.rep,
+                "\nmonitor #{mi}: {}x{} at {}x, {:.0} Hz; snip 1600x1000 with 4 annotations",
+                m.rect.w(),
+                m.rect.h(),
+                m.scale,
+                1000.0 / self.period
+            );
+            let mut wr = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.hwnd, &mut wr);
+            }
+            let _ = writeln!(self.rep, "  open (create, first frame, show): {open_ms:.1} ms; window {wr:?}; {}; {}", state(), mem());
+            self.run("idle after open", &Script::default(), false);
+            self.snap("open");
+
+            // Hover along the tools, then rest on the rail's Mirror button for its tooltip.
+            let (a, b, mir) = (rect("tool:select")?.center(), rect("tool:text")?.center(), rect("rail:mirror")?.center());
+            let mut sc = Script::default();
+            sc.move_to(a).glide(800.0, 0, |t| a.lerp(b, t)).glide(300.0, 0, |t| b.lerp(mir, ease(t))).wait(700.0);
+            self.run("hover across the tools, rest on Mirror", &sc, false);
+            self.snap("tooltip");
+
+            // Mirror, Replace: drag the split back and forth.
+            self.click("open Mirror", "rail:mirror")?;
+            self.expect("Mirror opens", state().contains("+mirror"));
+            self.snap("mirror");
+            let (ax, img) = (rect("axis")?, rect("image")?);
+            let (p0, amp) = (Pt::new(ax.x0, ax.cy()), img.w() * 0.3);
+            let mut sc = Script::default();
+            sc.drag(1600.0, |t| Pt::new(p0.x + amp * (std::f32::consts::TAU * 0.875 * t).sin(), p0.y + 30.0 * t));
+            self.run("Mirror Replace: drag the split", &sc, true);
+            self.snap("mirror-replace");
+
+            // Extend: the output grows and shrinks with the split.
+            self.click("switch to Extend", "pill:extend")?;
+            let (ax, img) = (rect("axis")?, rect("image")?);
+            let (p0, amp) = (Pt::new(ax.x0, ax.cy()), img.w() * 0.2);
+            let mut sc = Script::default();
+            sc.drag(1600.0, |t| Pt::new(p0.x + amp * (std::f32::consts::TAU * 0.875 * t).sin(), p0.y));
+            self.run("Mirror Extend: drag the split", &sc, true);
+            self.snap("mirror-extend");
+            self.click("Apply mirror", "pill:apply")?;
+            self.expect("Apply closes Mirror", !state().contains("+mirror"));
+            self.snap("mirror-applied");
+
+            // Crop: pull the bottom-right corner in, then straighten.
+            self.click("open Crop", "rail:crop")?;
+            self.expect("Crop opens", state().contains("+crop"));
+            self.snap("crop");
+            let c = rect("crop")?;
+            let (se, to) = (Pt::new(c.x1, c.y1), Pt::new(c.x1 - c.w() * 0.22, c.y1 - c.h() * 0.18));
+            let mut sc = Script::default();
+            sc.drag(900.0, |t| se.lerp(to, ease(t)));
+            self.run("Crop: drag the bottom-right handle", &sc, true);
+            let sl = rect("slider")?;
+            let at = |deg: f32| Pt::new(sl.x0 + sl.w() * (deg + 45.0) / 90.0, sl.cy());
+            let _ = writeln!(self.rep, "    slider {sl:?}, pill {:?}; {}", rect("pill").ok(), state());
+            let mut sc = Script::default();
+            sc.drag(1200.0, |t| at(15.0 * (std::f32::consts::TAU * 0.8 * t).sin()));
+            self.run("Crop: drag the straighten slider", &sc, true);
+            let _ = writeln!(self.rep, "    slider {:?}, pill {:?}; {}", rect("slider").ok(), rect("pill").ok(), state());
+            self.snap("crop-straighten");
+            self.click("Apply crop + straighten", "pill:apply")?;
+            self.expect("Apply closes Crop", !state().contains("+crop"));
+            self.snap("crop-applied");
+
+            // Region: select, then drag the selection, which lifts it.
+            self.click("open Region", "rail:region")?;
+            let im = rect("image")?;
+            let f = |x: f32, y: f32| Pt::new(im.x0 + im.w() * x, im.y0 + im.h() * y);
+            let mut sc = Script::default();
+            sc.drag(600.0, |t| f(0.15, 0.2).lerp(f(0.45, 0.6), t));
+            self.run("Region: draw the selection", &sc, true);
+            self.expect("a selection exists", state().contains("+selection"));
+            self.snap("region-selected");
+            let r = rect("region")?.center();
+            let to = r.add(Pt::new(im.w() * 0.3, im.h() * 0.12));
+            let mut sc = Script::default();
+            sc.drag(900.0, |t| r.lerp(to, ease(t)));
+            self.run("Region: drag the selection (lift + move)", &sc, true);
+            self.expect("the selection floats", state().contains("+patch"));
+            self.snap("region-moved");
+            self.click("Apply region", "pill:apply")?;
+            self.expect("Apply stamps the selection", !state().contains("+patch"));
+
+            // Zoom with the wheel at the image centre, pan with the middle button, fit.
+            let c = rect("image")?.center();
+            let mut sc = Script::default();
+            sc.move_to(c).wait(30.0).wheel(c, 120, 8, 70.0).wait(150.0).wheel(c, -120, 8, 70.0);
+            self.run("zoom: 8 wheel notches in, 8 out", &sc, false);
+            let mut sc = Script::default();
+            sc.middle_drag(1000.0, |t| {
+                let a = std::f32::consts::TAU * t;
+                Pt::new(c.x + 140.0 * a.sin(), c.y + 90.0 * (1.0 - a.cos()))
+            });
+            self.run("pan: middle-button drag", &sc, true);
+            self.click("Fit", "bar:fit")?;
+
+            // Draw an arrow, a pen scribble and a rectangle.
+            let im = rect("image")?;
+            let f = |x: f32, y: f32| Pt::new(im.x0 + im.w() * x, im.y0 + im.h() * y);
+            self.click("pick Arrow", "tool:arrow")?;
+            let mut sc = Script::default();
+            sc.drag(500.0, |t| f(0.2, 0.75).lerp(f(0.45, 0.45), ease(t)));
+            self.run("draw an arrow", &sc, true);
+            self.click("pick Pen", "tool:pen")?;
+            let mut sc = Script::default();
+            sc.drag(1500.0, |t| f(0.55 + 0.3 * t, 0.3 + 0.08 * (std::f32::consts::TAU * 5.0 * t).sin()));
+            self.run("pen scribble", &sc, true);
+            self.click("pick Rectangle", "tool:rect")?;
+            let mut sc = Script::default();
+            sc.drag(500.0, |t| f(0.6, 0.55).lerp(f(0.85, 0.8), ease(t)));
+            self.run("draw a rectangle", &sc, true);
+            self.expect("three new annotations", state().contains("annots 3"));
+            self.snap("annotated");
+
+            // Undo 4×, redo 2× from the bottom bar; rotate and flip from the rail.
+            let (u, rd) = (rect("bar:undo")?.center(), rect("bar:redo")?.center());
+            let mut sc = Script::default();
+            for _ in 0..4 {
+                sc.click(u).wait(80.0);
+            }
+            for _ in 0..2 {
+                sc.click(rd).wait(80.0);
+            }
+            self.run("undo ×4, redo ×2", &sc, false);
+            let (rc, fh) = (rect("rail:rotcw")?.center(), rect("rail:fliph")?.center());
+            let mut sc = Script::default();
+            sc.click(rc).wait(120.0).click(fh);
+            self.run("rotate right, flip horizontally", &sc, false);
+            self.snap("rotated");
+
+            // Keyboard: M opens Mirror, arrows nudge the split, Enter applies; C opens Crop,
+            // arrows straighten by 0.1°, Esc cancels and the view fits again.
+            let key = |sc: &mut Script, vk: u16| {
+                sc.push(WM_KEYDOWN, vk as usize, Pt::default()).wait(30.0).push(WM_KEYUP, vk as usize, Pt::default()).wait(90.0);
+            };
+            let zoom0 = state();
+            let mut sc = Script::default();
+            key(&mut sc, b'M' as u16);
+            for _ in 0..10 {
+                key(&mut sc, 0x27); // Right
+            }
+            key(&mut sc, 0x0D); // Enter
+            self.run("keys: M, Right ×10, Enter", &sc, false);
+            self.expect("M opened Mirror and Enter applied it", !state().contains("+mirror") && state().contains("undo true"));
+            let mut sc = Script::default();
+            key(&mut sc, b'C' as u16);
+            for _ in 0..5 {
+                key(&mut sc, 0x27);
+            }
+            self.run("keys: C, Right ×5", &sc, false);
+            self.expect("arrows straighten by 0.1°", state().contains("+crop 0.5°"));
+            let mut sc = Script::default();
+            key(&mut sc, 0x1B); // Esc
+            self.run("keys: Esc", &sc, false);
+            let zoom = |st: &str| st.split(" zoom ").nth(1).and_then(|z| z.split(' ').next()).map(str::to_string);
+            self.expect("Esc left Crop and the view fits again", !state().contains("+crop") && zoom(&state()) == zoom(&zoom0));
+            let _ = writeln!(self.rep, "    before the keys: {zoom0}\n    after:          {}", state());
+
+            // The other theme.
+            let dark = with(|_, e| e.dev_is_dark()).unwrap_or(true);
+            with(|_, e| e.dev_set_theme(Some(!dark)));
+            self.snap(if dark { "light" } else { "dark" });
+            with(|_, e| e.dev_set_theme(None));
+            self.settle(100.0);
+
+            // Move to the next monitor, as a title-bar drag across would (DPI change).
+            if let Some((ni, n)) = next {
+                let nw = n.work.offset(ox, oy);
+                let dpi0 = state();
+                let mut wr = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(self.hwnd, &mut wr);
+                }
+                let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
+                let t = Instant::now();
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        nw.cx() as i32 - ww / 2,
+                        (nw.cy() as i32 - wh / 2).max(nw.y0 as i32),
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                let set_ms = ms(t);
+                self.period = period_ms(self.hwnd);
+                // Centre again at the new size (as if dropped in the middle of the screen).
+                unsafe {
+                    let _ = GetWindowRect(self.hwnd, &mut wr);
+                    let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        (nw.cx() as i32 - ww / 2).max(nw.x0 as i32),
+                        (nw.cy() as i32 - wh / 2).max(nw.y0 as i32),
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    let _ = GetWindowRect(self.hwnd, &mut wr);
+                }
+                let _ = writeln!(self.rep, "  move to monitor #{ni}: SetWindowPos (DPI change, resize, relayout) {set_ms:.1} ms; window {wr:?}");
+                let _ = writeln!(self.rep, "    before: {dpi0}\n    after:  {}", state());
+                self.run("first frames on the new monitor", &Script::default(), false);
+                self.snap("moved");
+            }
+
+            // Esc with nothing left to back out of asks before discarding the edits.
+            let mut sc = Script::default();
+            key(&mut sc, 0x1B);
+            self.run("keys: Esc with nothing open", &sc, false);
+            self.snap("discard-dialog");
+            self.click("Keep editing", "dlg:keep")?;
+
+            // Save: bakes the image and hands it to the app (which hides the window and closes it).
+            self.click("Save", "bar:save")?;
+            let acts = ACTIONS.with(|a| a.borrow().join(", "));
+            self.expect("Save hands an export to the app", acts.contains("export"));
+            let _ = writeln!(self.rep, "  actions: {acts}");
+            close();
+            settle_closed();
+            let _ = writeln!(self.rep, "  after close (trim {:.1} ms): {}", trim_ms(), mem());
+            Ok(())
+        }
+
+        /// The same with a large photo: what costs grow with the image.
+        fn photo(&mut self, m: &Monitor) -> Result<(), String> {
+            let (ox, oy) = self.origin;
+            let t = Instant::now();
+            let img = synth_test_card(6000, 4000);
+            let gen = ms(t);
+            let open_ms = self.open(img, Vec::new(), m.work.offset(ox, oy))?;
+            let _ = writeln!(
+                self.rep,
+                "\nprimary monitor, 6000x4000 photo ({:.0} Hz; image made in {gen:.0} ms)\n  open: {open_ms:.1} ms; {}; {}",
+                1000.0 / self.period,
+                state(),
+                mem()
+            );
+            self.run("idle after open", &Script::default(), false);
+            self.snap("open");
+            self.click("open Mirror", "rail:mirror")?;
+            let (ax, img) = (rect("axis")?, rect("image")?);
+            let (p0, amp) = (Pt::new(ax.x0, ax.cy()), img.w() * 0.3);
+            let mut sc = Script::default();
+            sc.drag(1500.0, |t| Pt::new(p0.x + amp * (std::f32::consts::TAU * 0.875 * t).sin(), p0.y));
+            self.run("Mirror Replace: drag the split", &sc, true);
+            self.click("switch to Extend", "pill:extend")?;
+            let (ax, img) = (rect("axis")?, rect("image")?);
+            let (p0, amp) = (Pt::new(ax.x0, ax.cy()), img.w() * 0.15);
+            let mut sc = Script::default();
+            sc.drag(1500.0, |t| Pt::new(p0.x + amp * (std::f32::consts::TAU * 0.875 * t).sin(), p0.y));
+            self.run("Mirror Extend: drag the split", &sc, true);
+            self.click("Apply mirror", "pill:apply")?;
+            let _ = writeln!(self.rep, "    {}; {}", state(), mem());
+            self.snap("mirror-applied");
+            self.click("open Crop", "rail:crop")?;
+            let sl = rect("slider")?;
+            let at = |deg: f32| Pt::new(sl.x0 + sl.w() * (deg + 45.0) / 90.0, sl.cy());
+            let mut sc = Script::default();
+            sc.drag(1200.0, |t| at(10.0 * (std::f32::consts::TAU * 0.8 * t).sin()));
+            self.run("Crop: drag the straighten slider", &sc, true);
+            self.click("Apply crop + straighten", "pill:apply")?;
+            let _ = writeln!(self.rep, "    {}; {}", state(), mem());
+            self.click("open Region", "rail:region")?;
+            let im = rect("image")?;
+            let f = |x: f32, y: f32| Pt::new(im.x0 + im.w() * x, im.y0 + im.h() * y);
+            let mut sc = Script::default();
+            sc.drag(500.0, |t| f(0.2, 0.2).lerp(f(0.5, 0.6), t));
+            self.run("Region: draw the selection", &sc, true);
+            let r = rect("region")?.center();
+            let to = r.add(Pt::new(im.w() * 0.25, im.h() * 0.1));
+            let mut sc = Script::default();
+            sc.drag(900.0, |t| r.lerp(to, ease(t)));
+            self.run("Region: drag the selection (lift + move)", &sc, true);
+            self.click("Apply region", "pill:apply")?;
+            let c = rect("image")?.center();
+            let mut sc = Script::default();
+            sc.move_to(c).wait(30.0).wheel(c, 120, 8, 70.0).wait(150.0).wheel(c, -120, 8, 70.0);
+            self.run("zoom: 8 notches in, 8 out", &sc, false);
+            let mut sc = Script::default();
+            sc.middle_drag(1000.0, |t| {
+                let a = std::f32::consts::TAU * t;
+                Pt::new(c.x + 140.0 * a.sin(), c.y + 90.0 * (1.0 - a.cos()))
+            });
+            self.run("pan: middle-button drag", &sc, true);
+            self.click("Fit", "bar:fit")?;
+            self.click("rotate right", "rail:rotcw")?;
+            let u = rect("bar:undo")?.center();
+            let mut sc = Script::default();
+            for _ in 0..4 {
+                sc.click(u).wait(80.0);
+            }
+            self.run("undo ×4", &sc, false);
+            let _ = writeln!(self.rep, "    {}; {}", state(), mem());
+            self.snap("undone");
+            self.click("Save", "bar:save")?;
+            let acts = ACTIONS.with(|a| a.borrow().join(", "));
+            self.expect("Save hands an export to the app", acts.contains("export"));
+            let _ = writeln!(self.rep, "  actions: {acts}");
+            close();
+            settle_closed();
+            let _ = writeln!(self.rep, "  after close (trim {:.1} ms): {}", trim_ms(), mem());
+            Ok(())
+        }
+    }
+
+    fn settle_closed() {
+        let t = Instant::now();
+        while ms(t) < 150.0 {
+            let mut msg = MSG::default();
+            if unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    pub fn run(out: &Path) -> i32 {
+        let _ = std::fs::create_dir_all(out);
+        let mut rep = String::new();
+        let r = run_all(out, &mut rep);
+        close();
+        let code = match r {
+            Ok(0) => 0,
+            Ok(n) => {
+                let _ = writeln!(rep, "\n{n} UNEXPECTED results");
+                1
+            }
+            Err(e) => {
+                let _ = writeln!(rep, "FAILED: {e}");
+                1
+            }
+        };
+        let _ = std::fs::write(out.join("imgedit-live.txt"), &rep);
+        code
+    }
+
+    fn run_all(out: &Path, rep: &mut String) -> Result<usize, String> {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let g = Rc::new(Gfx::new().map_err(|e| e.to_string())?);
+        let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).map_err(|e| e.to_string())?.into() };
+        let class = w!("clack.dev-imgedit");
+        unsafe {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_DBLCLKS,
+                lpfnWndProc: Some(wndproc),
+                hInstance: hinst,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+        }
+        let mut dup = Duplicator::default();
+        let cap = Capture::grab(&g, &mut dup, false).map_err(|e| e.to_string())?;
+        let monitors = cap.monitors.clone();
+        let origin = (cap.origin_x as f32, cap.origin_y as f32);
+        drop(cap);
+        let mut cx = Ctx {
+            g,
+            dup,
+            class,
+            hinst,
+            out: out.to_path_buf(),
+            rep: String::new(),
+            bad: 0,
+            origin,
+            hwnd: HWND::default(),
+            period: 1000.0 / 60.0,
+            tag: String::new(),
+            shots: 0,
+        };
+        let _ = writeln!(
+            cx.rep,
+            "Image editor, live: real window, real message loop; input posted from a second thread at {:.0} Hz.\n\
+             input→Present: from posting an input to Present returning for the first frame that shows it\n\
+             (the display adds up to one refresh, DWM one more). {} monitors. Start: {}",
+            1000.0 / STEP,
+            monitors.len(),
+            mem()
+        );
+        // `CLACK_LIVE_ONLY=m1,photo` runs just those parts.
+        let only = std::env::var("CLACK_LIVE_ONLY").ok();
+        let wanted = |part: &str| only.as_deref().is_none_or(|o| o.split(',').any(|p| p.trim() == part));
+        for (i, m) in monitors.iter().enumerate() {
+            if !wanted(&format!("m{i}")) {
+                continue;
+            }
+            let next = (monitors.len() > 1).then(|| ((i + 1) % monitors.len(), &monitors[(i + 1) % monitors.len()]));
+            cx.tag = format!("m{i}");
+            if let Err(e) = cx.snip(i, m, next) {
+                cx.bad += 1;
+                let _ = writeln!(cx.rep, "  FAILED on monitor #{i}: {e} (state: {})", state());
+                close();
+            }
+        }
+        let (ox, oy) = origin;
+        let primary = monitors.iter().find(|m| m.rect.contains(Pt::new(1.0 - ox, 1.0 - oy))).copied().unwrap_or(monitors[0]);
+        cx.tag = "photo".into();
+        if wanted("photo") {
+            if let Err(e) = cx.photo(&primary) {
+                cx.bad += 1;
+                let _ = writeln!(cx.rep, "  FAILED on the photo: {e} (state: {})", state());
+                close();
+            }
+        }
+        let _ = writeln!(cx.rep, "\nend: {}", mem());
+        rep.push_str(&cx.rep);
+        Ok(cx.bad)
+    }
 }

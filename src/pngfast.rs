@@ -1,9 +1,10 @@
-//! Multi-threaded PNG encoder for screenshots.
+//! Multi-threaded PNG encoder for screenshots and edited images.
 //!
 //! The image is cut into horizontal strips. Every strip is filtered (adaptive per row) and
 //! deflated on its own core into an independent raw-deflate segment ending in a sync
 //! flush; the segments are stitched into one zlib stream, one IDAT chunk per strip.
-//! Output is a standard 8-bit RGB PNG with an sRGB chunk.
+//! Output is an 8-bit RGB PNG (when opaque) or 8-bit RGBA PNG (when any pixel has alpha < 255),
+//! with an sRGB chunk.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -20,14 +21,30 @@ const STRIP_BYTES: usize = 512 * 1024;
 /// Encodes top-down BGRA rows (stride = w * 4, alpha ignored). `progress` gets 0..1 and
 /// may be called from worker threads.
 pub fn encode(bgra: &[u8], w: u32, h: u32, progress: &(dyn Fn(f32) + Sync)) -> Vec<u8> {
-    encode_with(bgra, w, h, LEVEL, progress)
+    encode_inner::<3>(bgra, w, h, LEVEL, progress)
+}
+
+/// Encodes premultiplied BGRA rows: uses the 3-byte RGB fast path when every pixel is opaque,
+/// and switches to 4-byte straight RGBA when any pixel has `alpha < 255`.
+pub fn encode_rgba_auto(pbgra: &[u8], w: u32, h: u32, progress: &(dyn Fn(f32) + Sync)) -> Vec<u8> {
+    let has_alpha = pbgra.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
+    if has_alpha {
+        encode_inner::<4>(pbgra, w, h, LEVEL, progress)
+    } else {
+        encode(pbgra, w, h, progress)
+    }
 }
 
 /// `encode` with an explicit deflate level (1–9).
+#[cfg(feature = "devtools")]
 pub fn encode_with(bgra: &[u8], w: u32, h: u32, level: u32, progress: &(dyn Fn(f32) + Sync)) -> Vec<u8> {
+    encode_inner::<3>(bgra, w, h, level, progress)
+}
+
+fn encode_inner<const BPP: usize>(bgra: &[u8], w: u32, h: u32, level: u32, progress: &(dyn Fn(f32) + Sync)) -> Vec<u8> {
     let (wu, hu) = (w as usize, h as usize);
     assert!(bgra.len() >= wu * hu * 4, "pixel buffer too small");
-    let row = wu * 3 + 1;
+    let row = wu * BPP + 1;
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 16);
     let rows_per = (STRIP_BYTES / row).max(hu.div_ceil(threads * 3)).max(1).min(hu.max(1));
     let strips = hu.div_ceil(rows_per).max(1);
@@ -41,7 +58,7 @@ pub fn encode_with(bgra: &[u8], w: u32, h: u32, level: u32, progress: &(dyn Fn(f
         }
         let y0 = i * rows_per;
         let y1 = (y0 + rows_per).min(hu);
-        out.push((i, encode_strip(bgra, wu, y0, y1, i == 0, i == strips - 1, level)));
+        out.push((i, encode_strip::<BPP>(bgra, wu, y0, y1, i == 0, i == strips - 1, level)));
         let d = done.fetch_add(1, Ordering::Relaxed) + 1;
         progress(d as f32 / strips as f32);
     };
@@ -81,7 +98,8 @@ pub fn encode_with(bgra: &[u8], w: u32, h: u32, level: u32, progress: &(dyn Fn(f
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&w.to_be_bytes());
     ihdr.extend_from_slice(&h.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit, truecolor, deflate, adaptive, no interlace
+    let color_type = if BPP == 4 { 6 } else { 2 };
+    ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]); // 8-bit, RGB or RGBA, deflate, adaptive, no interlace
     write_chunk(&mut png, b"IHDR", &ihdr);
     write_chunk(&mut png, b"sRGB", &[0]);
     for (_, s) in &results {
@@ -100,17 +118,17 @@ struct Strip {
     raw_len: usize,
 }
 
-fn encode_strip(bgra: &[u8], w: usize, y0: usize, y1: usize, first: bool, last: bool, level: u32) -> Strip {
-    let row = w * 3;
+fn encode_strip<const BPP: usize>(bgra: &[u8], w: usize, y0: usize, y1: usize, first: bool, last: bool, level: u32) -> Strip {
+    let row = w * BPP;
     let mut prev = vec![0u8; row];
     let mut cur = vec![0u8; row];
     if y0 > 0 {
-        to_rgb(&bgra[(y0 - 1) * w * 4..y0 * w * 4], &mut prev);
+        convert_row::<BPP>(&bgra[(y0 - 1) * w * 4..y0 * w * 4], &mut prev);
     }
     let mut filtered = Vec::with_capacity((y1 - y0) * (row + 1));
     for y in y0..y1 {
-        to_rgb(&bgra[y * w * 4..(y + 1) * w * 4], &mut cur);
-        filter_row(&cur, &prev, &mut filtered);
+        convert_row::<BPP>(&bgra[y * w * 4..(y + 1) * w * 4], &mut cur);
+        filter_row::<BPP>(&cur, &prev, &mut filtered);
         std::mem::swap(&mut prev, &mut cur);
     }
     let mut hasher = simd_adler32::Adler32::new();
@@ -149,11 +167,36 @@ fn encode_strip(bgra: &[u8], w: usize, y0: usize, y1: usize, first: bool, last: 
 }
 
 #[inline]
-fn to_rgb(src: &[u8], dst: &mut [u8]) {
-    for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<3>().0) {
-        d[0] = s[2];
-        d[1] = s[1];
-        d[2] = s[0];
+fn convert_row<const BPP: usize>(src: &[u8], dst: &mut [u8]) {
+    if BPP == 3 {
+        for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<3>().0) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+        }
+    } else {
+        // Un-premultiply PBGRA → straight RGBA.
+        for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
+            let a = s[3];
+            if a == 255 {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            } else if a == 0 {
+                d[0] = 0;
+                d[1] = 0;
+                d[2] = 0;
+                d[3] = 0;
+            } else {
+                let au = a as u32;
+                let half = au / 2;
+                d[0] = ((s[2] as u32 * 255 + half) / au).min(255) as u8;
+                d[1] = ((s[1] as u32 * 255 + half) / au).min(255) as u8;
+                d[2] = ((s[0] as u32 * 255 + half) / au).min(255) as u8;
+                d[3] = a;
+            }
+        }
     }
 }
 
@@ -179,8 +222,7 @@ fn cost(v: u8) -> u32 {
 
 /// Picks the filter (None, Sub, Up, Paeth) with the smallest sum of absolute values, the
 /// classic libpng heuristic, and appends the filtered row.
-fn filter_row(cur: &[u8], prev: &[u8], out: &mut Vec<u8>) {
-    const BPP: usize = 3;
+fn filter_row<const BPP: usize>(cur: &[u8], prev: &[u8], out: &mut Vec<u8>) {
     let n = cur.len();
     let (mut s_none, mut s_sub, mut s_up, mut s_paeth) = (0u32, 0u32, 0u32, 0u32);
     for i in 0..BPP.min(n) {
@@ -308,6 +350,43 @@ mod tests {
                 assert_eq!(rgb[i * 3 + 2], px[i * 4], "B at {i} ({w}x{h})");
             }
         }
+    }
+
+    #[test]
+    fn round_trips_rgba_alpha() {
+        let (w, h) = (37, 29);
+        let mut pbgra = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let o = (y * w + x) * 4;
+                let a = if x < 10 { 0 } else if x < 20 { 128 } else { 255 };
+                let r = 200u8;
+                let g = 100u8;
+                let b = 40u8;
+                pbgra[o] = ((b as u16 * a as u16 + 127) / 255) as u8;
+                pbgra[o + 1] = ((g as u16 * a as u16 + 127) / 255) as u8;
+                pbgra[o + 2] = ((r as u16 * a as u16 + 127) / 255) as u8;
+                pbgra[o + 3] = a;
+            }
+        }
+        let enc = encode_rgba_auto(&pbgra, w as u32, h as u32, &|_| {});
+        let dec = png::Decoder::new(std::io::Cursor::new(&enc));
+        let mut r = dec.read_info().expect("header");
+        let mut buf = vec![0u8; r.output_buffer_size().expect("size")];
+        let info = r.next_frame(&mut buf).expect("frame");
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+        assert_eq!((info.width as usize, info.height as usize), (w, h));
+        // Transparent pixel
+        assert_eq!(&buf[0..4], &[0, 0, 0, 0]);
+        // Semi-transparent pixel (round-trip within ±1)
+        let o15 = 15 * 4;
+        assert_eq!(buf[o15 + 3], 128);
+        assert!((buf[o15] as i32 - 200).abs() <= 2);
+        assert!((buf[o15 + 1] as i32 - 100).abs() <= 2);
+        assert!((buf[o15 + 2] as i32 - 40).abs() <= 2);
+        // Opaque pixel
+        let o25 = 25 * 4;
+        assert_eq!(&buf[o25..o25 + 4], &[200, 100, 40, 255]);
     }
 
     #[test]
